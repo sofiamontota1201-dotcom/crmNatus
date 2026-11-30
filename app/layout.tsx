@@ -5,13 +5,15 @@ import { Outfit } from "next/font/google"
 import { ThemeProvider } from "@/components/theme-provider"
 import { Toaster } from "@/components/ui/toaster"
 import { SessionRefreshProvider } from "@/components/session-refresh-provider"
+import { OfflineProvider } from "@/components/offline/offline-provider"
 
 const outfit = Outfit({ subsets: ["latin"] })
 
 export const metadata: Metadata = {
   title: "CRM Natus | Papelería",
   description: "CRM para papelería Natus - Sistema de gestión",
-  generator: 'v0.dev'
+  generator: 'v0.dev',
+  manifest: "/manifest.webmanifest"
 }
 
 export default function RootLayout({
@@ -33,6 +35,7 @@ export default function RootLayout({
             {children}
           </SessionRefreshProvider>
           <Toaster />
+          <OfflineProvider />
         </ThemeProvider>
       </body>
     </html>

@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { supabase } from "@/lib/supabase"
 import { getUserPermissions } from "@/lib/permissions"
+import { getUserOfflineSafe } from "@/lib/offline/auth"
 import { motion, AnimatePresence } from "framer-motion"
 
 type NavItem = {
@@ -128,37 +129,39 @@ export function Navigation() {
   useEffect(() => {
     // Visibilidad por SUBMÓDULO: cada ítem del menú tiene su propio permiso.
     // Se activan/desactivan desde Roles y Permisos → Permisos del rol.
+    const applyPerms = (permList: string[]) => {
+      const visible = navigationSections
+        .map(s => ({
+          ...s,
+          items: s.items.filter(i => !i.requiredPermission || permList.includes(i.requiredPermission)),
+        }))
+        .filter(s => s.items.length > 0)
+      setVisibleSections(visible.map(s => s.title))
+      setVisibleItems(visible)
+    }
     const loadVisibility = async () => {
       try {
-        const { data: { user } } = await supabase.auth.getUser()
+        const { user, offline } = await getUserOfflineSafe()
         if (!user) {
           setVisibleSections([])
           setLoading(false)
           return
         }
+        if (offline) throw new Error("offline")
         const perms = await getUserPermissions(supabase, user.id)
-        setVisibleSections(
-          navigationSections
-            .map(s => ({
-              ...s,
-              items: s.items.filter(i => !i.requiredPermission || perms.permissions.includes(i.requiredPermission)),
-            }))
-            .filter(s => s.items.length > 0)
-            .map(s => s.title)
-        )
-        // Guardar los ítems visibles para el render
-        setVisibleItems(
-          navigationSections
-            .map(s => ({
-              ...s,
-              items: s.items.filter(i => !i.requiredPermission || perms.permissions.includes(i.requiredPermission)),
-            }))
-            .filter(s => s.items.length > 0)
-        )
+        // Copia local de los permisos para poder mostrar el menú sin internet
+        try { localStorage.setItem("natus_nav_perms", JSON.stringify(perms.permissions)) } catch {}
+        applyPerms(perms.permissions)
       } catch {
-        // Fail-closed: sin permisos no se muestra nada
-        setVisibleSections([])
-        setVisibleItems([])
+        // Sin conexión: usar los últimos permisos conocidos. Sin copia → fail-closed.
+        let cached: string[] | null = null
+        try { cached = JSON.parse(localStorage.getItem("natus_nav_perms") || "null") } catch {}
+        if (Array.isArray(cached)) {
+          applyPerms(cached)
+        } else {
+          setVisibleSections([])
+          setVisibleItems([])
+        }
       } finally {
         setLoading(false)
       }

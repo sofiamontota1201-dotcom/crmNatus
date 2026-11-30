@@ -113,6 +113,6 @@ export async function middleware(request: NextRequest) {
 export const config = {
   matcher: [
     // Exclude Next internals, API rate-limited separately, and all static assets in public/
-    '/((?!_next|favicon.ico|logo.png|images|fonts|brand|.*\\.(?:png|jpg|jpeg|gif|webp|svg|ico|txt|xml|json|woff|woff2|ttf|eot|otf|map)).*)',
+    '/((?!_next|sw.js|manifest.webmanifest|favicon.ico|logo.png|images|fonts|brand|.*\\.(?:png|jpg|jpeg|gif|webp|svg|ico|txt|xml|json|woff|woff2|ttf|eot|otf|map)).*)',
   ],
 }

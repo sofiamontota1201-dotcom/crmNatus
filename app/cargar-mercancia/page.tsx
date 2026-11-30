@@ -23,6 +23,8 @@ import { isNumericCodeName, normalizeSearch } from "@/lib/utils/product"
 import { toCamelCaseKeys } from "@/lib/utils/case"
 import { parseLocalDate, todayLocalISO } from "@/lib/utils/date"
 import { useDebounce } from "@/hooks/use-debounce"
+import { cacheGet, cacheSet } from "@/lib/offline/db"
+import { enqueueAndSend } from "@/lib/offline/outbox"
 import type { Product, Vendor, MerchandiseLoad } from "@/types/domain"
 import { Truck, Search, Plus, Trash2, CheckCircle, Package, DollarSign, ShoppingCart, Loader2, Clock, Eye, Filter, Check, ChevronsUpDown, X } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
@@ -118,8 +120,49 @@ export default function CargarMercanciaPage() {
         }
     }, [cart, cartLoaded])
 
+    const [offlineData, setOfflineData] = useState<number | null>(null)
+
+    const applyData = (d: { products: any[]; vendors: any[]; categories: any[]; history: any[] }) => {
+        const rawProducts = d.products
+        const stockMap: Record<number, number> = {}
+        const priceMap: Record<number, number> = {}
+        const sellPriceMap: Record<number, { p1: number; p2: number; p3: number }> = {}
+
+        for (const p of rawProducts) {
+            if (p.stocks) {
+                for (const s of p.stocks) {
+                    stockMap[s.product_id] = (stockMap[s.product_id] || 0) + s.current_quantity
+                    if (s.buying_price && (!priceMap[s.product_id] || s.buying_price < priceMap[s.product_id])) {
+                        priceMap[s.product_id] = s.buying_price
+                    }
+                    if (s.selling_price && (!sellPriceMap[s.product_id] || s.selling_price < sellPriceMap[s.product_id].p1)) {
+                        sellPriceMap[s.product_id] = { p1: s.selling_price, p2: s.selling_price_2 || 0, p3: s.selling_price_3 || 0 }
+                    }
+                }
+            }
+        }
+
+        const cleanProducts = rawProducts.map(({ stocks, ...rest }: any) => toCamelCaseKeys(rest))
+        setProducts(cleanProducts as any)
+        setVendorStocks(stockMap)
+        setProductPrices(priceMap)
+        setSellingPrices(sellPriceMap)
+        setVendors(d.vendors.map((v: any) => toCamelCaseKeys(v)) as any)
+        setCategories(d.categories as any)
+        setHistory(d.history.map((h: any) => toCamelCaseKeys(h)))
+    }
+
     const loadData = async () => {
         setLoading(true)
+        const cached = await cacheGet<any>("merch:data")
+        // Con red lenta: si hay copia local se muestra tras 6 s sin esperar al servidor
+        const slowTimer = cached
+            ? setTimeout(() => {
+                applyData(cached.value)
+                setOfflineData(cached.savedAt)
+                setLoading(false)
+            }, 6000)
+            : undefined
         try {
             const [productsRes, vendorsRes, categoriesRes, historyRes] = await Promise.all([
                 supabase.from('products').select(`
@@ -130,39 +173,31 @@ export default function CargarMercanciaPage() {
                 supabase.from('categories').select('id, name').eq('status', 1).order('name'),
                 fetch('/api/merchandise-load?limit=50').then(r => r.ok ? r.json() : []).catch(() => []),
             ])
+            clearTimeout(slowTimer)
 
-            if (productsRes.data) {
-                const rawProducts = productsRes.data as any[]
-                const stockMap: Record<number, number> = {}
-                const priceMap: Record<number, number> = {}
-                const sellPriceMap: Record<number, { p1: number; p2: number; p3: number }> = {}
-
-                for (const p of rawProducts) {
-                    if (p.stocks) {
-                        for (const s of p.stocks) {
-                            stockMap[s.product_id] = (stockMap[s.product_id] || 0) + s.current_quantity
-                            if (s.buying_price && (!priceMap[s.product_id] || s.buying_price < priceMap[s.product_id])) {
-                                priceMap[s.product_id] = s.buying_price
-                            }
-                            if (s.selling_price && (!sellPriceMap[s.product_id] || s.selling_price < sellPriceMap[s.product_id].p1)) {
-                                sellPriceMap[s.product_id] = { p1: s.selling_price, p2: s.selling_price_2 || 0, p3: s.selling_price_3 || 0 }
-                            }
-                        }
-                    }
-                }
-
-                const cleanProducts = rawProducts.map(({ stocks, ...rest }: any) => toCamelCaseKeys(rest))
-                setProducts(cleanProducts as any)
-                setVendorStocks(stockMap)
-                setProductPrices(priceMap)
-                setSellingPrices(sellPriceMap)
+            // supabase-js no lanza con fallas de red: devuelve .error
+            if (productsRes.error || vendorsRes.error || categoriesRes.error || !productsRes.data) {
+                throw productsRes.error || vendorsRes.error || categoriesRes.error || new Error("sin datos")
             }
 
-            if (vendorsRes.data) setVendors(vendorsRes.data.map((v: any) => toCamelCaseKeys(v)) as any)
-            if (categoriesRes.data) setCategories(categoriesRes.data as any)
-            if (Array.isArray(historyRes)) setHistory(historyRes.map((h: any) => toCamelCaseKeys(h)))
+            const fresh = {
+                products: productsRes.data as any[],
+                vendors: (vendorsRes.data ?? []) as any[],
+                categories: (categoriesRes.data ?? []) as any[],
+                history: Array.isArray(historyRes) ? historyRes : [],
+            }
+            applyData(fresh)
+            setOfflineData(null)
+            cacheSet("merch:data", fresh)
         } catch (e) {
+            clearTimeout(slowTimer)
             console.error(e)
+            if (cached) {
+                applyData(cached.value)
+                setOfflineData(cached.savedAt)
+            } else {
+                toast({ title: "Sin conexión", description: "No hay datos guardados en este equipo. Conéctate una vez para descargar el catálogo.", variant: "destructive" })
+            }
         } finally {
             setLoading(false)
         }
@@ -243,33 +278,32 @@ export default function CargarMercanciaPage() {
 
         setSubmitting(true)
         try {
-            const res = await fetch('/api/merchandise-load', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    vendorId: vendorId ? Number(vendorId) : null,
-                    referenceCode: referenceCode || null,
-                    notes: notes || null,
-                    loadDate,
-                    items: cart.map(c => ({
-                        productId: c.product.id,
-                        quantity: c.quantity,
-                        unitCost: c.unitCost,
-                        sellingPrice: c.sellingPrice || 0,
-                        sellingPrice2: c.sellingPrice2 || 0,
-                        sellingPrice3: c.sellingPrice3 || 0,
-                    })),
-                }),
-            })
+            const payload = {
+                vendorId: vendorId ? Number(vendorId) : null,
+                referenceCode: referenceCode || null,
+                notes: notes || null,
+                loadDate,
+                items: cart.map(c => ({
+                    productId: c.product.id,
+                    quantity: c.quantity,
+                    unitCost: c.unitCost,
+                    sellingPrice: c.sellingPrice || 0,
+                    sellingPrice2: c.sellingPrice2 || 0,
+                    sellingPrice3: c.sellingPrice3 || 0,
+                })),
+            }
+            const vendorName = vendors.find(v => v.id.toString() === vendorId)?.name
+            // Se guarda primero en este equipo; si no hay internet queda en cola y se envía sola
+            const res = await enqueueAndSend(
+                "merchandise_load",
+                payload,
+                `Carga ${cartItems} und. · ${vendorName || "sin proveedor"}`
+            )
+            if (res.error) throw new Error(res.error)
 
-            const data = await res.json()
-
-            if (!res.ok) throw new Error(data.error)
-
-            toast({
-                title: "¡Carga Exitosa!",
-                description: `${cartItems} unidades de ${cart.length} productos cargadas al inventario`
-            })
+            toast(res.synced
+                ? { title: "¡Carga Exitosa!", description: `${cartItems} unidades de ${cart.length} productos cargadas al inventario` }
+                : { title: "Carga guardada sin conexión", description: `${cartItems} unidades de ${cart.length} productos guardadas en este equipo. Se enviarán solas cuando vuelva internet.` })
 
             setCart([])
             localStorage.removeItem("natus_mercancia_cart")
@@ -403,6 +437,11 @@ export default function CargarMercanciaPage() {
         <div className="flex min-h-screen bg-background overflow-hidden">
             <Navigation />
             <main className="flex-1 p-4 md:p-8 transition-all duration-300 overflow-y-auto scrollbar-thin">
+                {offlineData !== null && (
+                    <div className="mb-3 rounded-md bg-amber-500 text-white text-xs text-center py-1 px-2">
+                        Sin conexión · catálogo guardado el {new Date(offlineData).toLocaleString("es-CO")}. Las cargas se guardan en este equipo y se envían solas al volver internet.
+                    </div>
+                )}
                 {/* Header compacto */}
                 <div className="flex items-center justify-between mb-4 pt-16 md:pt-0">
                     <div>

@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
 import { requireUser } from '@/lib/api-auth'
+import { randomUUID } from 'crypto'
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const adminClient = createClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -31,138 +34,52 @@ export async function POST(request: NextRequest) {
     if (!auth.ok) return auth.response
 
     try {
-        const body: CreateLoadRequest = await request.json()
+        const body: CreateLoadRequest & { clientUuid?: string } = await request.json()
 
         if (!body.items || body.items.length === 0) {
             return NextResponse.json({ error: 'Debe agregar al menos un producto' }, { status: 400 })
         }
 
-        // Fecha retroactiva opcional (YYYY-MM-DD) con hora 12:00 para evitar desfases de zona horaria
-        const loadCreatedAt = body.loadDate ? `${body.loadDate}T12:00:00` : undefined
+        // clientUuid = llave de idempotencia generada en el navegador (modo offline):
+        // si el envío se repite tras un corte de red, no se duplica la carga.
+        const clientUuid = body.clientUuid && UUID_RE.test(body.clientUuid) ? body.clientUuid : randomUUID()
 
-        const totalItems = body.items.reduce((sum, item) => sum + item.quantity, 0)
-        const totalCost = body.items.reduce((sum, item) => sum + (item.quantity * item.unitCost), 0)
+        // Toda la carga (cabecera + stock + ítems) corre en UNA transacción SQL
+        const { data, error } = await adminClient.rpc('create_merchandise_load', {
+            p_client_uuid: clientUuid,
+            p_payload: {
+                vendor_id: body.vendorId || null,
+                reference_code: body.referenceCode || null,
+                notes: body.notes || null,
+                // Fecha retroactiva opcional (YYYY-MM-DD) a las 12:00 para evitar desfases de zona horaria
+                load_created_at: body.loadDate ? `${body.loadDate}T12:00:00` : null,
+                created_by: auth.user.id,
+                items: body.items.map((i) => ({
+                    product_id: i.productId,
+                    stock_id: i.stockId ?? null,
+                    quantity: i.quantity,
+                    unit_cost: i.unitCost,
+                    selling_price: i.sellingPrice ?? 0,
+                    selling_price_2: i.sellingPrice2 ?? 0,
+                    selling_price_3: i.sellingPrice3 ?? 0,
+                })),
+            },
+        })
 
-        const loadPayload: Record<string, any> = {
-            vendor_id: body.vendorId || null,
-            reference_code: body.referenceCode || null,
-            notes: body.notes || null,
-            total_items: totalItems,
-            total_cost: totalCost,
-            status: 'completed',
-            created_by: body.createdBy || null,
-        }
-        if (loadCreatedAt) loadPayload.created_at = loadCreatedAt
-
-        const { data: load, error: loadError } = await adminClient
-            .from('merchandise_loads')
-            .insert(loadPayload)
-            .select('id')
-            .single()
-
-        if (loadError) throw loadError
-
-        for (const item of body.items) {
-            let stockId = item.stockId
-
-            if (stockId) {
-                const { data: stock } = await adminClient
-                    .from('stocks')
-                    .select('id, current_quantity, stock_quantity')
-                    .eq('id', stockId)
-                    .single()
-
-                if (stock) {
-                    const newQty = stock.current_quantity + item.quantity
-                    await adminClient
-                        .from('stocks')
-                        .update({
-                            current_quantity: newQty,
-                            stock_quantity: stock.stock_quantity + item.quantity,
-                        })
-                        .eq('id', stockId)
-                }
-            } else {
-                // Reutilizar la fila de stock existente del producto: las unidades se
-                // suman y las referencias de compra quedan en merchandise_load_items
-                const { data: existingStocks } = await adminClient
-                    .from('stocks')
-                    .select('id, current_quantity, stock_quantity')
-                    .eq('product_id', item.productId)
-                    .eq('status', 1)
-                    .order('created_at', { ascending: false })
-                    .limit(1)
-
-                const existing = existingStocks?.[0]
-
-                if (existing) {
-                    const { error: updateError } = await adminClient
-                        .from('stocks')
-                        .update({
-                            current_quantity: existing.current_quantity + item.quantity,
-                            stock_quantity: existing.stock_quantity + item.quantity,
-                            buying_price: item.unitCost,
-                            ...((item.sellingPrice ?? 0) > 0 ? { selling_price: item.sellingPrice } : {}),
-                            ...((item.sellingPrice2 ?? 0) > 0 ? { selling_price_2: item.sellingPrice2 } : {}),
-                            ...((item.sellingPrice3 ?? 0) > 0 ? { selling_price_3: item.sellingPrice3 } : {}),
-                        })
-                        .eq('id', existing.id)
-
-                    if (updateError) throw updateError
-                    stockId = existing.id
-                } else {
-                    const productCode = `STOCK-${Date.now().toString().slice(-8)}`
-                    const chalanNo = `CH-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Date.now().toString().slice(-4)}`
-
-                    const { data: newStock, error: stockError } = await adminClient
-                        .from('stocks')
-                        .insert({
-                            product_id: item.productId,
-                            vendor_id: body.vendorId || null,
-                            product_code: productCode,
-                            chalan_no: chalanNo,
-                            buying_price: item.unitCost,
-                            selling_price: item.sellingPrice || 0,
-                            selling_price_2: item.sellingPrice2 || 0,
-                            selling_price_3: item.sellingPrice3 || 0,
-                            stock_quantity: item.quantity,
-                            current_quantity: item.quantity,
-
-                            status: 1,
-                            ...(loadCreatedAt ? { created_at: loadCreatedAt } : {}),
-                        })
-                        .select('id')
-                        .single()
-
-                    if (stockError) throw stockError
-                    stockId = newStock.id
-                }
-            }
-
-            const { error: itemError } = await adminClient
-                .from('merchandise_load_items')
-                .insert({
-                    load_id: load.id,
-                    stock_id: stockId,
-                    product_id: item.productId,
-                    quantity: item.quantity,
-                    unit_cost: item.unitCost,
-                    total_cost: item.quantity * item.unitCost,
-                })
-
-            if (itemError) throw itemError
-        }
+        if (error) throw error
 
         return NextResponse.json({
             success: true,
-            loadId: load.id,
-            totalItems,
-            totalCost,
+            loadId: data.load_id,
+            duplicate: !!data.duplicate,
+            totalItems: data.total_items,
+            totalCost: data.total_cost,
         })
 
     } catch (err: any) {
         console.error('Merchandise load error:', err)
-        return NextResponse.json({ error: err.message }, { status: 500 })
+        // 422 = la base de datos rechazó la carga (no sirve reintentar); 500 = fallo transitorio
+        return NextResponse.json({ error: err.message }, { status: err?.code ? 422 : 500 })
     }
 }
 

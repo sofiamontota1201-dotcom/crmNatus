@@ -8,6 +8,11 @@ const nextConfig = {
   async headers() {
     return [
       {
+        // El service worker nunca debe quedar cacheado por el navegador/CDN
+        source: '/sw.js',
+        headers: [{ key: 'Cache-Control', value: 'no-cache, no-store, must-revalidate' }],
+      },
+      {
         source: '/:path*',
         headers: [
           { key: 'X-Frame-Options', value: 'DENY' },

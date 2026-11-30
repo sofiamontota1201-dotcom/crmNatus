@@ -41,6 +41,9 @@ import { cn } from "@/lib/utils"
 import { todayLocalISO } from "@/lib/utils/date"
 import { isNumericCodeName, normalizeSearch } from "@/lib/utils/product"
 import { useDebounce } from "@/hooks/use-debounce"
+import { cacheGet, cacheSet } from "@/lib/offline/db"
+import { enqueueAndSend, pendingSaleQuantities, type SalePayload } from "@/lib/offline/outbox"
+import { getUserOfflineSafe } from "@/lib/offline/auth"
 
 // --- TYPES ---
 interface SellItem {
@@ -119,7 +122,18 @@ export default function SellsPage() {
   useEffect(() => {
     const loadCart = async () => {
       try {
-        const pendingCart = await cartsRepository.getOrCreate()
+        // Si el flag está activo, el carrito se vació sin red y la copia en la nube quedó vieja
+        if (localStorage.getItem("natus_cart_clear_pending")) {
+          await cartsRepository.clear()
+          localStorage.removeItem("natus_cart_clear_pending")
+          setCartLoaded(true)
+          return
+        }
+        // Con internet inestable no se espera indefinidamente: tras 4 s se usa la copia local
+        const pendingCart = await Promise.race([
+          cartsRepository.getOrCreate(),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 4000)),
+        ])
         if (pendingCart && Array.isArray(pendingCart.items) && pendingCart.items.length > 0) {
           setSelectedItems(pendingCart.items)
           if (pendingCart.customerId) {
@@ -186,10 +200,13 @@ export default function SellsPage() {
   }, [selectedItems, formData, globalDiscount, cartLoaded])
 
   // --- INITIALIZATION ---
+  const [offlineData, setOfflineData] = useState<number | null>(null) // fecha (ms) de la copia local en uso
+
   useEffect(() => {
     let mounted = true
     const init = async () => {
-      const { data: { user } } = await supabase.auth.getUser()
+      // Sin internet NO se debe expulsar al usuario: se usa la sesión local
+      const { user } = await getUserOfflineSafe()
       if (mounted) {
         setSession(user)
         if (!user) router.replace('/login')
@@ -197,7 +214,34 @@ export default function SellsPage() {
     }
     init()
 
+    // Descuenta de la lista lo ya vendido sin conexión y aún no sincronizado
+    const applyPending = async (list: Stock[]): Promise<Stock[]> => {
+      const pending = await pendingSaleQuantities()
+      if (pending.size === 0) return list
+      return list
+        .map((st) => (pending.has(st.id) ? { ...st, currentQuantity: Math.max(0, (st.currentQuantity ?? 0) - pending.get(st.id)!) } : st))
+        .filter((st) => (st.currentQuantity ?? 0) > 0 || st.id < 0)
+    }
+
     const loadData = async () => {
+      const cached = await Promise.all([
+        cacheGet<Customer[]>("pos:customers"),
+        cacheGet<Stock[]>("pos:stocks"),
+        cacheGet<any[]>("pos:categories"),
+      ])
+      const hasCache = !!(cached[0] && cached[1] && cached[2])
+
+      const showCache = async () => {
+        if (!hasCache || !mounted) return
+        setCustomers(cached[0]!.value)
+        setStocks(await applyPending(cached[1]!.value))
+        setCategories(cached[2]!.value)
+        setOfflineData(Math.min(cached[0]!.savedAt, cached[1]!.savedAt, cached[2]!.savedAt))
+        setLoading(false)
+      }
+
+      // Con red lenta: si la copia local existe, se muestra tras 6 s sin esperar al servidor
+      const slowTimer = hasCache ? setTimeout(showCache, 6000) : undefined
       try {
         // Fase 1: clientes + productos con stock + categorías → render inmediato
         const [c, s, cat] = await Promise.all([
@@ -205,19 +249,33 @@ export default function SellsPage() {
           stocksRepository.listForPOSActive(),
           categoriesRepository.listActive()
         ])
+        clearTimeout(slowTimer)
+        const sAdj = await applyPending(s)
         if (mounted) {
           setCustomers(c)
-          setStocks(s)
+          setStocks(sAdj)
           setCategories(cat)
+          setOfflineData(null)
           setLoading(false)
         }
+        cacheSet("pos:customers", c)
+        cacheSet("pos:categories", cat)
+        cacheSet("pos:stocks", s)
 
         // Fase 2 (no bloqueante): productos sin ningún lote se agregan al final
         const noStock = await stocksRepository.listForPOSWithoutStock(s)
         if (mounted) setStocks(prev => [...prev, ...noStock])
+        cacheSet("pos:stocks", [...s, ...noStock])
       } catch (err) {
+        clearTimeout(slowTimer)
         console.error("Error loading data:", err)
-        toast({ title: "Error", description: "Error cargando datos del sistema", variant: "destructive" })
+        if (hasCache) {
+          await showCache()
+          toast({ title: "Sin conexión", description: "Trabajando con la copia guardada en este equipo. Las ventas se enviarán al volver internet." })
+        } else {
+          setLoading(false)
+          toast({ title: "Sin conexión", description: "No hay datos guardados en este equipo. Conéctate una vez para descargar el catálogo.", variant: "destructive" })
+        }
       }
     }
     loadData()
@@ -305,7 +363,10 @@ export default function SellsPage() {
     setFormData(prev => ({ ...prev, customerId: "" }))
     setGlobalDiscount("")
     localStorage.removeItem("natus_cart")
-    cartsRepository.clear().catch(console.error)
+    cartsRepository.clear().catch(() => {
+      // Sin red: marcar para vaciar la copia en la nube al reconectar (evita que reviva el carrito vendido)
+      try { localStorage.setItem("natus_cart_clear_pending", "1") } catch {}
+    })
   }
 
   // --- CALCULATIONS ---
@@ -324,6 +385,50 @@ export default function SellsPage() {
   const [expressPaymentMethod, setExpressPaymentMethod] = useState("0")
   const [expressReceipt, setExpressReceipt] = useState<ReceiptData | null>(null)
   const receiptRef = useRef<ReceiptPrintHandle>(null)
+
+  // Guarda la venta en el equipo (IndexedDB) y trata de enviarla. Sin red queda en cola.
+  // La venta nunca se pierde por falta de internet.
+  const persistSale = async () => {
+    const details = selectedItems.map(item => {
+      const stock = stocks.find((s) => s.id.toString() === item.stockId)!
+      return {
+        stockId: Number(item.stockId),
+        soldQuantity: item.quantity,
+        buyPrice: stock.buyingPrice,
+        soldPrice: item.price,
+        totalBuyPrice: stock.buyingPrice * item.quantity,
+        totalSoldPrice: item.total,
+        discount: item.discountPercent,
+        discountType: 2,
+        discountAmount: item.price * item.quantity - item.total,
+      }
+    })
+    const payload: SalePayload = {
+      customerId: Number.parseInt(formData.customerId),
+      branchId: 1,
+      totalAmount: total,
+      paidAmount: total,
+      sellDate: formData.sellDate,
+      discountAmount: totalDiscount,
+      paymentMethod: Number.parseInt(expressPaymentMethod),
+      paymentStatus: 0, // Pendiente - se marca pagada en Cerrar Caja
+      details,
+    }
+    const customerName = customers.find(c => c.id.toString() === formData.customerId)?.customerName || "Consumidor Final"
+    const res = await enqueueAndSend("sale", payload, `Venta ${total.toLocaleString("es-CO")} · ${customerName}`)
+    if (res.error) throw new Error(res.error)
+
+    const stockUpdates = selectedItems.map(item => {
+      const stock = stocks.find((s) => s.id.toString() === item.stockId)!
+      return { id: stock.id, currentQuantity: stock.currentQuantity - item.quantity }
+    })
+    return {
+      synced: res.synced,
+      sellLabel: res.synced ? `#${res.serverId}` : `OFF-${res.id.slice(0, 6).toUpperCase()}`,
+      stockUpdates,
+      shortfalls: res.shortfalls ?? [],
+    }
+  }
 
   const handleExpressCheckout = () => {
     if (selectedItems.length === 0) {
@@ -356,48 +461,10 @@ export default function SellsPage() {
         }
       }
 
-      const sellData = {
-        customerId: Number.parseInt(formData.customerId),
-        branchId: 1,
-        totalAmount: total,
-        paidAmount: total,
-        sellDate: formData.sellDate,
-        discountAmount: totalDiscount,
-        paymentMethod: Number.parseInt(expressPaymentMethod),
-        paymentStatus: 0,  // Pendiente - se marca pagada en Cerrar Caja
+      const { sellLabel, synced, stockUpdates, shortfalls } = await persistSale()
+      if (shortfalls.length > 0) {
+        toast({ title: "Revisar inventario", description: "Al sincronizar, el stock de algún producto no alcanzaba (se vendió desde otro equipo). Verifica el inventario.", variant: "destructive" })
       }
-      const sell = await sellsRepository.create(sellData as any)
-
-      const details = selectedItems.map(item => {
-        const stock = stocks.find((s) => s.id.toString() === item.stockId)
-        if (!stock) return null
-        return {
-          stockId: Number(item.stockId),
-          sellId: sell.id,
-          soldQuantity: item.quantity,
-          buyPrice: stock.buyingPrice,
-          soldPrice: item.price,
-          totalBuyPrice: stock.buyingPrice * item.quantity,
-          totalSoldPrice: item.total,
-          discount: item.discountPercent,
-          discountType: 2,
-          discountAmount: item.price * item.quantity - item.total,
-        }
-      }).filter(Boolean) as any[]
-
-      const stockUpdates = selectedItems.map(item => {
-        const stock = stocks.find((s) => s.id.toString() === item.stockId)
-        if (!stock) return null
-        return { id: stock.id, currentQuantity: stock.currentQuantity - item.quantity }
-      }).filter(Boolean) as { id: number; currentQuantity: number }[]
-
-      await Promise.all([
-        sellsRepository.createDetailsBatch(details),
-        stocksRepository.batchUpdateQuantities(stockUpdates),
-      ]).catch(async (e) => {
-        await sellsRepository.remove(sell.id)
-        throw e
-      })
 
       const customer = customers.find(c => c.id.toString() === formData.customerId)
       const jsPDFMod = await import('jspdf')
@@ -417,7 +484,7 @@ export default function SellsPage() {
       doc.setFont('helvetica', 'normal')
       doc.text(`${BILLING_INFO.owner} · NIT ${BILLING_INFO.nit} · ${BILLING_INFO.address}, ${BILLING_INFO.city}`, 148.5, 20.5, { align: 'center' })
       doc.setFontSize(10)
-      doc.text(`Venta #${sell.id} - ${new Date().toLocaleDateString('es-CO')}`, 148.5, 25, { align: 'center' })
+      doc.text(`Venta ${sellLabel} - ${new Date().toLocaleDateString('es-CO')}`, 148.5, 25, { align: 'center' })
 
       doc.setTextColor(40, 40, 40)
       doc.setFont('helvetica', 'bold')
@@ -443,12 +510,12 @@ export default function SellsPage() {
       doc.setFontSize(14)
       doc.setFont('helvetica', 'bold')
       doc.text(`TOTAL: $${total.toLocaleString()}`, 283, lastY, { align: 'right' })
-      doc.save(`Factura_Express_${sell.id}.pdf`)
+      doc.save(`Factura_Express_${sellLabel.replace('#', '')}.pdf`)
 
       // Impresión térmica (impresora especial 80mm)
       const payLabelThermal = expressPaymentMethod === "0" ? 'Efectivo' : expressPaymentMethod === "1" ? 'Tarjeta' : 'Transferencia'
       setExpressReceipt({
-        receiptNumber: `EX-${sell.id}`,
+        receiptNumber: `EX-${sellLabel.replace('#', '')}`,
         customerName: customer?.customerName || null,
         date: new Date().toISOString(),
         items: selectedItems.map(item => ({ id: `${item.stockId}`, name: item.productName, quantity: item.quantity, price: item.total })),
@@ -458,7 +525,9 @@ export default function SellsPage() {
       })
       receiptRef.current?.print()
 
-      toast({ title: "¡Factura Express!", description: `Venta #${sell.id} generada` })
+      toast(synced
+        ? { title: "¡Factura Express!", description: `Venta ${sellLabel} generada` }
+        : { title: "Venta guardada sin conexión", description: `Venta ${sellLabel} guardada en este equipo. Se enviará sola cuando vuelva internet.` })
       clearCart()
       // Actualizar stock en memoria (evita recargar todo el inventario del POS)
       setStocks(prev => prev
@@ -495,50 +564,14 @@ export default function SellsPage() {
         }
       }
 
-      const sellData = {
-        customerId: Number.parseInt(formData.customerId),
-        branchId: 1,
-        totalAmount: total,
-        paidAmount: total,
-        sellDate: formData.sellDate,
-        discountAmount: totalDiscount,
-        paymentMethod: Number.parseInt(expressPaymentMethod),
-        paymentStatus: 0,
+      const { sellLabel, synced, stockUpdates, shortfalls } = await persistSale()
+      if (shortfalls.length > 0) {
+        toast({ title: "Revisar inventario", description: "Al sincronizar, el stock de algún producto no alcanzaba (se vendió desde otro equipo). Verifica el inventario.", variant: "destructive" })
       }
-      const sell = await sellsRepository.create(sellData as any)
 
-      const details = selectedItems.map(item => {
-        const stock = stocks.find((s) => s.id.toString() === item.stockId)
-        if (!stock) return null
-        return {
-          stockId: Number(item.stockId),
-          sellId: sell.id,
-          soldQuantity: item.quantity,
-          buyPrice: stock.buyingPrice,
-          soldPrice: item.price,
-          totalBuyPrice: stock.buyingPrice * item.quantity,
-          totalSoldPrice: item.total,
-          discount: item.discountPercent,
-          discountType: 2,
-          discountAmount: item.price * item.quantity - item.total,
-        }
-      }).filter(Boolean) as any[]
-
-      const stockUpdates = selectedItems.map(item => {
-        const stock = stocks.find((s) => s.id.toString() === item.stockId)
-        if (!stock) return null
-        return { id: stock.id, currentQuantity: stock.currentQuantity - item.quantity }
-      }).filter(Boolean) as { id: number; currentQuantity: number }[]
-
-      await Promise.all([
-        sellsRepository.createDetailsBatch(details),
-        stocksRepository.batchUpdateQuantities(stockUpdates),
-      ]).catch(async (e) => {
-        await sellsRepository.remove(sell.id)
-        throw e
-      })
-
-      toast({ title: "Venta Cargada", description: `Venta #${sell.id} cargada al historial. Pendiente de facturación.` })
+      toast(synced
+        ? { title: "Venta Cargada", description: `Venta ${sellLabel} cargada al historial. Pendiente de facturación.` }
+        : { title: "Venta guardada sin conexión", description: `Venta ${sellLabel} guardada en este equipo. Se enviará sola cuando vuelva internet.` })
       clearCart()
       // Actualizar stock en memoria (evita recargar todo el inventario del POS)
       setStocks(prev => prev
@@ -598,6 +631,12 @@ export default function SellsPage() {
       <Navigation />
 
       <main className="flex-1 flex flex-col md:flex-row h-full transition-all duration-300 relative">
+
+        {offlineData !== null && (
+          <div className="absolute top-0 inset-x-0 z-30 bg-amber-500 text-white text-xs text-center py-1 px-2">
+            Sin conexión · catálogo guardado el {new Date(offlineData).toLocaleString("es-CO")}. Las ventas se guardan y se envían solas al volver internet.
+          </div>
+        )}
 
         {/* MOBILE TABS (Visible only on mobile) */}
         <div className="md:hidden flex h-14 border-b border-gray-200 bg-gray-50 z-20 shrink-0">

@@ -1,0 +1,11 @@
+{
+  "name": "CRM Natus",
+  "short_name": "Natus",
+  "description": "CRM Natus - ventas e inventario (funciona sin conexión)",
+  "start_url": "/sells",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#228b22",
+  "icons": [{ "src": "/icon-500.png", "sizes": "500x500", "type": "image/png", "purpose": "any" }]
+}
