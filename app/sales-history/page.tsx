@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect, useMemo } from "react"
+import { useState, useEffect, useMemo, useRef } from "react"
 import { Navigation } from "@/components/navigation"
 import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -28,7 +28,7 @@ import { parseLocalDate, todayLocalISO } from "@/lib/utils/date"
 import { isNumericCodeName, normalizeSearch } from "@/lib/utils/product"
 import { useToast } from "@/hooks/use-toast"
 import { useDebounce } from "@/hooks/use-debounce"
-import { BILLING_INFO } from "@/components/print/receipt-print"
+import { BILLING_INFO, ReceiptPrint, type ReceiptPrintHandle, type ReceiptData } from "@/components/print/receipt-print"
 
 interface CartItem {
     stockId: string
@@ -59,6 +59,8 @@ export default function SalesHistoryPage() {
     const [updating, setUpdating] = useState(false)
     const [discounts, setDiscounts] = useState<Record<number, number>>({})
     const [globalDiscount, setGlobalDiscount] = useState("")
+    const [receipt, setReceipt] = useState<ReceiptData | null>(null)
+    const receiptRef = useRef<ReceiptPrintHandle>(null)
 
     // --- NUEVA VENTA RETROACTIVA ---
     const [newSaleOpen, setNewSaleOpen] = useState(false)
@@ -756,6 +758,32 @@ export default function SalesHistoryPage() {
         } finally {
             setUpdating(false)
         }
+    }
+
+    // --- TIQUETE TÉRMICO ---
+    const printReceipt = async (sale: any) => {
+        const { data: { session } } = await supabase.auth.getSession()
+        const meta = session?.user?.user_metadata
+        const customer = sales.find(s => s.id === sale.id)?.customers
+        setReceipt({
+            receiptNumber: String(sale.id),
+            customerName: sale.customers?.customerName || "Consumidor Final",
+            customerDocument: customer?.cedula || "222222222222",
+            date: sale.createdAt,
+            items: (sale.details || []).map((d: any) => ({
+                id: d.id,
+                code: d.stock?.productCode || "",
+                name: d.stock?.product?.productName || "Producto",
+                quantity: d.soldQuantity,
+                unitPrice: d.soldPrice || 0,
+                total: d.totalSoldPrice || 0,
+            })),
+            total: sale.totalAmount,
+            paymentMethod: getPaymentMethodName(sale.paymentMethod),
+            discount: sale.discountAmount > 0 ? sale.discountAmount : undefined,
+            cashier: meta?.full_name || meta?.name,
+        })
+        receiptRef.current?.print()
     }
 
     // --- PDF GENERATION HELPERS ---
@@ -1648,6 +1676,13 @@ export default function SalesHistoryPage() {
                                     )}
 
                                         <Button
+                                            variant="outline"
+                                            onClick={() => printReceipt(selectedSale)}
+                                            className="text-gray-800 flex items-center gap-2"
+                                        >
+                                            <Receipt className="w-4 h-4" /> Imprimir tiquete
+                                        </Button>
+                                        <Button
                                             onClick={() => exportInvoicePDF(selectedSale)}
                                             className="bg-primary hover:bg-primary/90 text-white flex items-center gap-2"
                                         >
@@ -1848,6 +1883,7 @@ export default function SalesHistoryPage() {
                     </DialogContent>
                 </Dialog>
             </main>
+            <ReceiptPrint ref={receiptRef} data={receipt} />
         </div>
     )
 }

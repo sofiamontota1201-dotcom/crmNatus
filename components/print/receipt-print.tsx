@@ -1,6 +1,7 @@
 "use client"
 
 import { forwardRef, useImperativeHandle, useRef } from "react"
+import { createPortal } from "react-dom"
 
 /**
  * Formato de impresión para impresora térmica (80 mm) extraído de restaurant-proyect.
@@ -20,19 +21,24 @@ export const BILLING_INFO = {
 
 export interface ReceiptItem {
   id: number | string
+  code: string
   name: string
   quantity: number
-  price: number
+  unitPrice: number
+  total: number
 }
 
 export interface ReceiptData {
-  receiptNumber?: string | null
-  customerName?: string | null
+  receiptNumber: string
+  customerName: string
+  customerDocument: string
   date: string
   items: ReceiptItem[]
   total: number
-  paymentMethod?: string | null
+  paymentMethod: string
   discount?: number
+  cashReceived?: number
+  cashier?: string
 }
 
 export interface ReceiptPrintHandle {
@@ -51,65 +57,90 @@ export const ReceiptPrint = forwardRef<ReceiptPrintHandle, { data: ReceiptData |
       },
     }))
 
-    const formatCurrency = (amount: number) =>
-      new Intl.NumberFormat("es-CO", {
-        style: "currency",
-        currency: "COP",
-        minimumFractionDigits: 0,
-      }).format(amount)
+    const money = (amount: number) => amount.toLocaleString("es-CO")
+    const row = { display: "flex", justifyContent: "space-between", gap: 8 } as const
+    const line = { borderTop: "1px dashed #000", margin: "6px 0" } as const
+    const center = { textAlign: "center", margin: 0 } as const
 
-    return (
+    if (!data) return null
+
+    // Se monta directo en <body> para que el diseño de la pantalla no recorte la impresión
+    return createPortal(
       <>
         <style>{`
+          #receipt-print-section { display: none; }
           @media print {
-            body * { visibility: hidden; }
-            #receipt-print-section, #receipt-print-section * { visibility: visible; }
-            #receipt-print-section {
-              position: absolute;
-              left: 0;
-              top: 0;
-              width: 320px;
-            }
+            @page { size: 80mm auto; margin: 0; }
+            body > *:not(#receipt-print-section) { display: none !important; }
+            #receipt-print-section { display: block; }
           }
         `}</style>
 
-        {data && (
-          <div style={{ display: "none" }}>
-            <div ref={printRef} id="receipt-print-section" style={{ fontFamily: "monospace", width: 320 }}>
-              <h1 style={{ textAlign: "center", margin: 0, fontSize: 22 }}>{BILLING_INFO.businessName}</h1>
-              <p style={{ textAlign: "center", margin: "4px 0 0 0" }}>{BILLING_INFO.owner}</p>
-              <p style={{ textAlign: "center", margin: 0 }}>NIT {BILLING_INFO.nit}</p>
-              <p style={{ textAlign: "center", margin: 0 }}>{BILLING_INFO.address}</p>
-              <p style={{ textAlign: "center", margin: "0 0 8px 0" }}>{BILLING_INFO.city}</p>
-              <h2 style={{ textAlign: "center", marginBottom: 8 }}>Ticket de Venta</h2>
+        <div ref={printRef} id="receipt-print-section" style={{ fontFamily: "Arial, sans-serif", width: "72mm", padding: "2mm 4mm", fontSize: 12, lineHeight: 1.35, color: "#000" }}>
+          {/* Guardar el logo en public/brand/logo.png; mientras no exista no se muestra */}
+          <img
+            src="/brand/logo.png"
+            alt=""
+            style={{ display: "block", margin: "0 auto", width: 110 }}
+            onError={(e) => { e.currentTarget.style.display = "none" }}
+          />
+          <p style={{ ...center, fontSize: 18, fontWeight: "bold" }}>{BILLING_INFO.businessName}</p>
+          <p style={{ ...center, fontWeight: "bold" }}>{BILLING_INFO.owner}</p>
+          <p style={center}>NIT: {BILLING_INFO.nit}</p>
+          <p style={center}>DIRECC: {BILLING_INFO.address}</p>
+          <p style={center}>{BILLING_INFO.city}</p>
+          {data.receiptNumber && <p style={{ margin: "8px 0 0" }}>Factura de Venta Pos: {data.receiptNumber}</p>}
+          <p style={{ margin: 0 }}>Fecha: {new Date(data.date).toLocaleString("es-CO")}</p>
+          <div style={line} />
 
-              {data.receiptNumber && <p><b>No.:</b> {data.receiptNumber}</p>}
-              <p><b>Fecha:</b> {new Date(data.date).toLocaleString("es-ES")}</p>
-              {data.customerName && <p><b>Cliente:</b> {data.customerName}</p>}
-              <hr />
-
-              <h3 style={{ margin: "8px 0 4px 0" }}>Productos</h3>
-              <ul style={{ paddingLeft: 0, listStyle: "none" }}>
-                {data.items.map((item) => (
-                  <li key={item.id} style={{ marginBottom: 4 }}>
-                    {item.name} x{item.quantity} - {formatCurrency(item.price)}
-                  </li>
-                ))}
-              </ul>
-              <hr />
-
-              {!!data.discount && (
-                <p style={{ margin: "4px 0" }}>
-                  <b>Descuento:</b> {formatCurrency(data.discount)}
-                </p>
-              )}
-              <p style={{ fontSize: 18, margin: "8px 0" }}><b>Total: {formatCurrency(data.total)}</b></p>
-              <p><b>Método de pago:</b> {data.paymentMethod || "-"}</p>
-              <p style={{ textAlign: "center", marginTop: 12 }}>¡Gracias por su compra!</p>
-            </div>
+          <div style={{ ...row, fontWeight: "bold" }}>
+            <span style={{ flex: 2 }}>Codigo/Descrip.</span>
+            <span style={{ flex: 1, textAlign: "right" }}>Cant.</span>
+            <span style={{ flex: 1, textAlign: "right" }}>Vr.Und</span>
+            <span style={{ flex: 1, textAlign: "right" }}>Total</span>
           </div>
-        )}
-      </>
+          <div style={line} />
+          {data.items.map((item) => (
+            <div key={item.id} style={{ marginBottom: 4, breakInside: "avoid" }}>
+              <div>{item.code} {item.name}</div>
+              <div style={row}>
+                <span style={{ flex: 2 }} />
+                <span style={{ flex: 1, textAlign: "right" }}>{item.quantity}</span>
+                <span style={{ flex: 1, textAlign: "right" }}>{money(item.unitPrice)}</span>
+                <span style={{ flex: 1, textAlign: "right" }}>{money(item.total)}</span>
+              </div>
+            </div>
+          ))}
+          <div style={line} />
+
+          {!!data.discount && (
+            <div style={row}><span>DESCUENTO</span><span>{money(data.discount)}</span></div>
+          )}
+          <div style={{ ...row, fontWeight: "bold", fontSize: 14 }}>
+            <span>ITEMS {data.items.length}</span>
+            <span>TOTAL</span>
+            <span>{money(data.total)}</span>
+          </div>
+          <div style={line} />
+
+          <p style={center}>MEDIOS DE PAGO</p>
+          <div style={row}><span>{data.paymentMethod.toUpperCase()}</span><span>{money(data.total)}</span></div>
+          {data.cashReceived !== undefined && (
+            <>
+              <div style={{ ...row, marginTop: 6 }}><span>EFECTIVO RECIBIDO</span><span>{money(data.cashReceived)}</span></div>
+              <div style={row}><span>CAMBIO ENTREGADO</span><span>{money(data.cashReceived - data.total)}</span></div>
+            </>
+          )}
+          <div style={line} />
+
+          <p style={{ margin: 0 }}>{data.customerDocument} {data.customerName.toUpperCase()}</p>
+          <div style={line} />
+          {data.cashier && <p style={{ margin: 0 }}>CAJERO: {data.cashier.toUpperCase()}</p>}
+          <p style={{ margin: 0 }}>CAJA: 1</p>
+          <p style={{ ...center, marginTop: 10 }}>¡GRACIAS POR SU COMPRA!</p>
+        </div>
+      </>,
+      document.body,
     )
   },
 )

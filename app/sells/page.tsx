@@ -2,7 +2,7 @@
 
 import type React from "react"
 import { useState, useEffect, useMemo, useRef } from "react"
-import { ReceiptPrint, BILLING_INFO, type ReceiptPrintHandle, type ReceiptData } from "@/components/print/receipt-print"
+import { ReceiptPrint, type ReceiptPrintHandle, type ReceiptData } from "@/components/print/receipt-print"
 import { Navigation } from "@/components/navigation"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -12,19 +12,9 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
-  DialogTrigger,
 } from "@/components/ui/dialog"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
 import { supabase } from "@/lib/supabase"
 import type { Sell, Customer, Stock, SellDetail } from "@/types/domain"
@@ -42,7 +32,7 @@ import { todayLocalISO } from "@/lib/utils/date"
 import { isNumericCodeName, normalizeSearch } from "@/lib/utils/product"
 import { useDebounce } from "@/hooks/use-debounce"
 import { cacheGet, cacheSet } from "@/lib/offline/db"
-import { enqueueAndSend, pendingSaleQuantities, type SalePayload } from "@/lib/offline/outbox"
+import { enqueueAndSend, pendingSaleQuantities, subscribeOutbox, getOutboxSnapshot, type OutboxItem, type SalePayload } from "@/lib/offline/outbox"
 import { getUserOfflineSafe } from "@/lib/offline/auth"
 
 // --- TYPES ---
@@ -57,6 +47,8 @@ interface SellItem {
   total: number // Valor Total con Descuento
   availableStock: number
 }
+
+type SaleLine = { name: string; quantity: number; total: number }
 
 // --- CONSTANTS ---
 const PAYMENT_METHODS = [
@@ -85,7 +77,7 @@ export default function SellsPage() {
   const [selectedCategory, setSelectedCategory] = useState("all")
 
   // Mobile Tab State
-  const [activeTab, setActiveTab] = useState<'products' | 'cart'>('products')
+  const [activeTab, setActiveTab] = useState<'products' | 'cart' | 'day'>('products')
 
   // Cart & Form State
   const [selectedItems, setSelectedItems] = useState<SellItem[]>([])
@@ -99,6 +91,8 @@ export default function SellsPage() {
   })
   const [documentType, setDocumentType] = useState<"express">("express")
   const [globalDiscount, setGlobalDiscount] = useState<string>("")
+  const customerId = formData.customerId
+  const setCustomerId = (id: string) => setFormData(prev => ({ ...prev, customerId: id }))
   const [isDetailsExpanded, setIsDetailsExpanded] = useState(true)
 
   // Modals
@@ -120,15 +114,25 @@ export default function SellsPage() {
 
   // --- LOAD CART FROM SUPABASE (with localStorage fallback) ---
   useEffect(() => {
-    const loadCart = async () => {
+    const readLocal = (): SellItem[] => {
       try {
-        // Si el flag está activo, el carrito se vació sin red y la copia en la nube quedó vieja
-        if (localStorage.getItem("natus_cart_clear_pending")) {
-          await cartsRepository.clear()
-          localStorage.removeItem("natus_cart_clear_pending")
-          setCartLoaded(true)
-          return
-        }
+        const parsed = JSON.parse(localStorage.getItem("natus_cart") || "[]")
+        return Array.isArray(parsed) ? parsed : []
+      } catch {
+        return []
+      }
+    }
+
+    const loadCart = async () => {
+      // Hay cambios que no alcanzaron a subir: la copia de este equipo manda sobre la de la nube
+      if (localStorage.getItem("natus_cart_dirty") || localStorage.getItem("natus_cart_clear_pending")) {
+        localStorage.removeItem("natus_cart_clear_pending")
+        setSelectedItems(readLocal())
+        setFormData(prev => ({ ...prev, customerId: localStorage.getItem("natus_cart_customer") || "" }))
+        setCartLoaded(true)
+        return
+      }
+      try {
         // Con internet inestable no se espera indefinidamente: tras 4 s se usa la copia local
         const pendingCart = await Promise.race([
           cartsRepository.getOrCreate(),
@@ -137,35 +141,18 @@ export default function SellsPage() {
         if (pendingCart && Array.isArray(pendingCart.items) && pendingCart.items.length > 0) {
           setSelectedItems(pendingCart.items)
           if (pendingCart.customerId) {
-            setFormData(prev => ({
-              ...prev,
-              customerId: pendingCart.customerId?.toString() || "",
-              sellDate: pendingCart.sellDate || todayLocalISO(),
-            }))
+            setFormData(prev => ({ ...prev, customerId: pendingCart.customerId?.toString() || "" }))
           }
           if (pendingCart.globalDiscount) {
             setGlobalDiscount(pendingCart.globalDiscount)
           }
         } else {
           // Fallback: intentar cargar de localStorage si la DB está vacía
-          const saved = localStorage.getItem("natus_cart")
-          if (saved) {
-            try {
-              const parsed = JSON.parse(saved)
-              if (Array.isArray(parsed) && parsed.length > 0) {
-                setSelectedItems(parsed)
-              }
-            } catch {}
-          }
+          setSelectedItems(readLocal())
         }
       } catch (err) {
         console.error("Error loading cart from DB, falling back to localStorage:", err)
-        const saved = localStorage.getItem("natus_cart")
-        if (saved) {
-          try {
-            setSelectedItems(JSON.parse(saved))
-          } catch {}
-        }
+        setSelectedItems(readLocal())
       }
       setCartLoaded(true)
     }
@@ -177,7 +164,12 @@ export default function SellsPage() {
     if (!cartLoaded) return
 
     // Siempre guardar en localStorage como respaldo rápido
-    localStorage.setItem("natus_cart", JSON.stringify(selectedItems))
+    const serialized = JSON.stringify(selectedItems)
+    if (serialized !== (localStorage.getItem("natus_cart") ?? "[]")) {
+      localStorage.setItem("natus_cart_dirty", "1")
+    }
+    localStorage.setItem("natus_cart", serialized)
+    localStorage.setItem("natus_cart_customer", formData.customerId)
 
     // Guardar en Supabase con debounce (500ms después del último cambio)
     const timeoutId = setTimeout(async () => {
@@ -191,6 +183,7 @@ export default function SellsPage() {
           globalDiscount,
           documentType,
         })
+        localStorage.removeItem("natus_cart_dirty")
       } catch (err) {
         console.error("Error saving cart to DB:", err)
       }
@@ -290,15 +283,36 @@ export default function SellsPage() {
     return sub - discount
   }
 
-  const addProductToCart = (stock: Stock, priceLevel: 1 | 2 | 3 = 1) => {
+  // Unidades de un lote ya anotadas en cualquiera de las dos facturas
+  const unitsInCarts = (stockId: string) =>
+    selectedItems.reduce((acc, i) => (i.stockId === stockId ? acc + i.quantity : acc), 0)
+
+  const addProductToCart = (stock: Stock, priceLevel: 1 | 2 | 3 = 1): boolean => {
     const activeDiscount = parseFloat(globalDiscount) || 0
 
     let selectedPrice = stock.sellingPrice
     if (priceLevel === 2) selectedPrice = stock.sellingPrice2 ?? 0
     if (priceLevel === 3) selectedPrice = stock.sellingPrice3 ?? 0
 
+    const stockId = stock.id.toString()
+    if (unitsInCarts(stockId) + 1 > stock.currentQuantity) {
+      toast({ title: "Stock insuficiente", description: `Solo hay ${stock.currentQuantity} disponibles (contando las dos facturas)`, variant: "destructive" })
+      return false
+    }
+
+    // Mismo producto al mismo precio: se suma a la línea existente
+    const existing = selectedItems.findIndex(
+      i => i.stockId === stockId && i.price === selectedPrice && i.discountPercent === activeDiscount,
+    )
+    if (existing >= 0) {
+      setSelectedItems(selectedItems.map((i, idx) => idx === existing
+        ? { ...i, quantity: i.quantity + 1, total: calculateItemTotal(i.price, i.quantity + 1, i.discountPercent) }
+        : i))
+      return true
+    }
+
     const newItem: SellItem = {
-      stockId: stock.id.toString(),
+      stockId,
       productName: stock.products?.productName || "Producto",
       productCode: stock.productCode || "REF",
       quantity: 1,
@@ -309,81 +323,140 @@ export default function SellsPage() {
       availableStock: stock.currentQuantity,
     }
     setSelectedItems([...selectedItems, newItem])
+    return true
   }
 
-  const updateQuantity = (index: number, delta: number) => {
-    const newItems = [...selectedItems]
-    const item = newItems[index]
+  const patchItem = (item: SellItem, patch: Partial<SellItem>) => {
+    const next = { ...item, ...patch }
+    next.total = calculateItemTotal(next.price, next.quantity, next.discountPercent)
+    setSelectedItems(prev => prev.map(i => (i === item ? next : i)))
+  }
+
+  const removeItem = (item: SellItem) => setSelectedItems(prev => prev.filter(i => i !== item))
+
+  const updateQuantity = (item: SellItem, delta: number) => {
     const newQty = item.quantity + delta
 
     if (newQty <= 0) {
-      removeItem(index)
+      removeItem(item)
       return
     }
 
-    if (newQty > item.availableStock) {
-      toast({ title: "Stock insuficiente", description: `Solo hay ${item.availableStock} disponibles`, variant: "destructive" })
+    const inStock = stocks.find(s => s.id.toString() === item.stockId)?.currentQuantity ?? item.availableStock
+    const available = inStock - (unitsInCarts(item.stockId) - item.quantity)
+    if (delta > 0 && newQty > available) {
+      toast({ title: "Stock insuficiente", description: `Solo hay ${Math.max(0, available)} disponibles para esta línea`, variant: "destructive" })
       return
     }
 
-    item.quantity = newQty
-    item.total = calculateItemTotal(item.price, item.quantity, item.discountPercent)
-    setSelectedItems(newItems)
+    patchItem(item, { quantity: newQty })
   }
 
-  const updatePrice = (index: number, newPrice: number) => {
-    const newItems = [...selectedItems]
-    const item = newItems[index]
+  const updatePrice = (item: SellItem, price: number) => patchItem(item, { price: Math.max(0, price) })
 
-    const validPrice = Math.max(0, newPrice)
-    item.price = validPrice
-    item.total = calculateItemTotal(validPrice, item.quantity, item.discountPercent)
-    setSelectedItems(newItems)
-  }
-
-  const updateDiscount = (index: number, newDiscount: number) => {
-    const newItems = [...selectedItems]
-    const item = newItems[index]
-
-    // Validate discount range (0-100)
-    const validDiscount = Math.max(0, Math.min(100, newDiscount))
-
-    item.discountPercent = validDiscount
-    item.total = calculateItemTotal(item.price, item.quantity, validDiscount)
-    setSelectedItems(newItems)
-  }
-
-  const removeItem = (index: number) => {
-    const newItems = selectedItems.filter((_, i) => i !== index)
-    setSelectedItems(newItems)
-  }
+  const updateDiscount = (item: SellItem, discount: number) =>
+    patchItem(item, { discountPercent: Math.max(0, Math.min(100, discount)) })
 
   const clearCart = () => {
     setSelectedItems([])
-    setFormData(prev => ({ ...prev, customerId: "" }))
-    setGlobalDiscount("")
-    localStorage.removeItem("natus_cart")
-    cartsRepository.clear().catch(() => {
-      // Sin red: marcar para vaciar la copia en la nube al reconectar (evita que reviva el carrito vendido)
-      try { localStorage.setItem("natus_cart_clear_pending", "1") } catch {}
-    })
+    setCustomerId("")
   }
 
   // --- CALCULATIONS ---
-  const subtotal = selectedItems.reduce((acc, item) => acc + (item.price * item.quantity), 0)
-  const totalDiscount = selectedItems.reduce((acc, item) => {
-    const sub = item.price * item.quantity
-    const discount = sub * (item.discountPercent / 100)
-    return acc + discount
-  }, 0)
-  const subtotalAfterDiscount = subtotal - totalDiscount
-  const total = subtotalAfterDiscount
-  const globalDiscountPercent = parseFloat(globalDiscount) || 0
+  const totalDiscount = selectedItems.reduce((acc, item) => acc + (item.price * item.quantity - item.total), 0)
+  const total = selectedItems.reduce((acc, item) => acc + item.total, 0)
 
-  // --- EXPRESS CHECKOUT ---
-  const [expressModalOpen, setExpressModalOpen] = useState(false)
-  const [expressPaymentMethod, setExpressPaymentMethod] = useState("0")
-  const [expressReceipt, setExpressReceipt] = useState<ReceiptData | null>(null)
+  // --- VENTAS DEL DÍA ---
+  const [paymentMethod, setPaymentMethod] = useState("0")
+  const [daySales, setDaySales] = useState<any[]>([])
+  const [outboxItems, setOutboxItems] = useState<OutboxItem[]>([])
+  const [openSaleId, setOpenSaleId] = useState<string | null>(null)
+  const [saleLines, setSaleLines] = useState<Record<string, SaleLine[]>>({})
+
+  const loadDaySales = async () => {
+    const today = todayLocalISO()
+    try {
+      const list = await sellsRepository.list({ from: today, to: today })
+      setDaySales(list)
+      cacheSet("pos:daysales", { date: today, list })
+    } catch (err) {
+      console.error("Error loading day sales:", err)
+      const cached = await cacheGet<{ date: string; list: any[] }>("pos:daysales")
+      if (cached?.value.date === today) setDaySales(cached.value.list)
+    }
+  }
+
+  useEffect(() => {
+    const sync = () => setOutboxItems(getOutboxSnapshot().items)
+    sync()
+    return subscribeOutbox(sync)
+  }, [])
+
+  // Ventas hechas sin internet que todavía no llegan al servidor
+  const queuedSales = outboxItems.filter(
+    i => i.type === "sale" && i.status === "pending" && (i.payload as SalePayload).sellDate === todayLocalISO(),
+  )
+
+  // Se vuelve a consultar al entrar y cada vez que cambia la cola (una venta sale o se sincroniza)
+  useEffect(() => {
+    loadDaySales()
+  }, [queuedSales.length])
+
+  const toggleSale = async (key: string, saleId?: number) => {
+    setOpenSaleId(openSaleId === key ? null : key)
+    if (openSaleId === key || !saleId) return
+    try {
+      const sale = await sellsRepository.getWithDetails(saleId)
+      setSaleLines(prev => ({
+        ...prev,
+        [key]: (sale.details || []).map((d: any) => ({
+          name: d.stock?.product?.productName || "Producto",
+          quantity: d.soldQuantity,
+          total: d.totalSoldPrice,
+        })),
+      }))
+    } catch (err) {
+      console.error("Error loading sale detail:", err)
+      toast({ title: "Sin conexión", description: "No se pudo cargar el detalle de la venta", variant: "destructive" })
+    }
+  }
+
+  const dayEntries = [
+    ...queuedSales.map(i => {
+      const p = i.payload as SalePayload
+      return {
+        key: i.id,
+        saleId: undefined as number | undefined,
+        title: `OFF-${i.id.slice(0, 6).toUpperCase()}`,
+        customer: customers.find(c => c.id === p.customerId)?.customerName || "Consumidor Final",
+        time: i.createdAt,
+        total: p.totalAmount,
+        payment: p.paymentMethod,
+        queued: true,
+        lines: p.details.map(d => ({
+          name: stocks.find(st => st.id === d.stockId)?.products?.productName || "Producto",
+          quantity: d.soldQuantity,
+          total: d.totalSoldPrice,
+        })) as SaleLine[],
+      }
+    }),
+    ...daySales.filter(sale => sale.paymentStatus !== 3).map(sale => ({
+      key: String(sale.id),
+      saleId: sale.id as number | undefined,
+      title: `#${sale.id}`,
+      customer: sale.customers?.customerName || "Consumidor Final",
+      time: sale.createdAt,
+      total: sale.totalAmount,
+      payment: sale.paymentMethod,
+      queued: false,
+      lines: saleLines[String(sale.id)],
+    })),
+  ]
+  const dayTotal = dayEntries.reduce((acc, e) => acc + (e.total || 0), 0)
+
+  // --- TIQUETE ---
+  const [cashReceived, setCashReceived] = useState("")
+  const [receipt, setReceipt] = useState<ReceiptData | null>(null)
   const receiptRef = useRef<ReceiptPrintHandle>(null)
 
   // Guarda la venta en el equipo (IndexedDB) y trata de enviarla. Sin red queda en cola.
@@ -404,23 +477,25 @@ export default function SellsPage() {
       }
     })
     const payload: SalePayload = {
-      customerId: Number.parseInt(formData.customerId),
+      customerId: Number.parseInt(customerId),
       branchId: 1,
       totalAmount: total,
       paidAmount: total,
-      sellDate: formData.sellDate,
+      sellDate: todayLocalISO(),
       discountAmount: totalDiscount,
-      paymentMethod: Number.parseInt(expressPaymentMethod),
+      paymentMethod: Number.parseInt(paymentMethod),
       paymentStatus: 0, // Pendiente - se marca pagada en Cerrar Caja
       details,
     }
-    const customerName = customers.find(c => c.id.toString() === formData.customerId)?.customerName || "Consumidor Final"
+    const customerName = customers.find(c => c.id.toString() === customerId)?.customerName || "Consumidor Final"
     const res = await enqueueAndSend("sale", payload, `Venta ${total.toLocaleString("es-CO")} · ${customerName}`)
     if (res.error) throw new Error(res.error)
 
-    const stockUpdates = selectedItems.map(item => {
-      const stock = stocks.find((s) => s.id.toString() === item.stockId)!
-      return { id: stock.id, currentQuantity: stock.currentQuantity - item.quantity }
+    // Un mismo lote puede estar en varias líneas (distinto precio): se descuenta el total
+    const stockUpdates = [...new Set(selectedItems.map(i => i.stockId))].map(stockId => {
+      const stock = stocks.find((s) => s.id.toString() === stockId)!
+      const sold = selectedItems.reduce((acc, i) => (i.stockId === stockId ? acc + i.quantity : acc), 0)
+      return { id: stock.id, currentQuantity: stock.currentQuantity - sold }
     })
     return {
       synced: res.synced,
@@ -430,123 +505,8 @@ export default function SellsPage() {
     }
   }
 
-  const handleExpressCheckout = () => {
-    if (selectedItems.length === 0) {
-      toast({ title: "Carrito vacío", description: "Agrega productos", variant: "destructive" })
-      return
-    }
-    if (!formData.customerId) {
-      toast({ title: "Cliente requerido", description: "Selecciona un cliente", variant: "destructive" })
-      return
-    }
-    setExpressModalOpen(true)
-  }
-
-  const confirmExpressSale = async () => {
-    setExpressModalOpen(false)
-    setProcessing(true)
-    try {
-      // Validar stock de todos los productos ANTES de crear la venta
-      for (const item of selectedItems) {
-        const stock = stocks.find((s) => s.id.toString() === item.stockId)
-        if (!stock) {
-          toast({ title: "Producto no disponible", description: `"${item.productName}" ya no tiene stock. Elimínalo del carrito.`, variant: "destructive" })
-          setProcessing(false)
-          return
-        }
-        if ((stock.currentQuantity ?? 0) < item.quantity) {
-          toast({ title: "Stock insuficiente", description: `"${item.productName}" solo tiene ${stock.currentQuantity} unidades.`, variant: "destructive" })
-          setProcessing(false)
-          return
-        }
-      }
-
-      const { sellLabel, synced, stockUpdates, shortfalls } = await persistSale()
-      if (shortfalls.length > 0) {
-        toast({ title: "Revisar inventario", description: "Al sincronizar, el stock de algún producto no alcanzaba (se vendió desde otro equipo). Verifica el inventario.", variant: "destructive" })
-      }
-
-      const customer = customers.find(c => c.id.toString() === formData.customerId)
-      const jsPDFMod = await import('jspdf')
-      const jsPDF = jsPDFMod.default
-      const autoTableMod = await import('jspdf-autotable')
-      const autoTable = autoTableMod.default
-      const doc = new jsPDF('l', 'mm', 'a4')
-      const GREEN = [34, 139, 34] as [number, number, number]
-
-      doc.setFillColor(...GREEN)
-      doc.rect(0, 0, 297, 35, 'F')
-      doc.setTextColor(255, 255, 255)
-      doc.setFontSize(18)
-      doc.setFont('helvetica', 'bold')
-      doc.text('FACTURA EXPRESS', 148.5, 15, { align: 'center' })
-      doc.setFontSize(8)
-      doc.setFont('helvetica', 'normal')
-      doc.text(`${BILLING_INFO.owner} · NIT ${BILLING_INFO.nit} · ${BILLING_INFO.address}, ${BILLING_INFO.city}`, 148.5, 20.5, { align: 'center' })
-      doc.setFontSize(10)
-      doc.text(`Venta ${sellLabel} - ${new Date().toLocaleDateString('es-CO')}`, 148.5, 25, { align: 'center' })
-
-      doc.setTextColor(40, 40, 40)
-      doc.setFont('helvetica', 'bold')
-      doc.text('Cliente:', 14, 48)
-      doc.setFont('helvetica', 'normal')
-      doc.text(customer?.customerName || 'Consumidor Final', 40, 48)
-      const payLabel = expressPaymentMethod === "0" ? 'Efectivo' : expressPaymentMethod === "1" ? 'Tarjeta' : 'Transferencia'
-      doc.setFont('helvetica', 'bold')
-      doc.text('Pago:', 180, 48)
-      doc.setFont('helvetica', 'normal')
-      doc.text(payLabel, 200, 48)
-
-      autoTable(doc, {
-        head: [['#', 'Producto', 'Cant.', 'P. Unitario', 'Total']],
-        body: selectedItems.map((item, i) => [(i+1).toString(), item.productName, item.quantity.toString(), `$${item.price.toLocaleString()}`, `$${item.total.toLocaleString()}`]),
-        startY: 65,
-        styles: { fontSize: 9, cellPadding: 4 },
-        headStyles: { fillColor: GREEN, textColor: 255, fontStyle: 'bold' },
-        alternateRowStyles: { fillColor: [245, 250, 245] },
-      })
-
-      const lastY = (doc as any).lastAutoTable.finalY + 10
-      doc.setFontSize(14)
-      doc.setFont('helvetica', 'bold')
-      doc.text(`TOTAL: $${total.toLocaleString()}`, 283, lastY, { align: 'right' })
-      doc.save(`Factura_Express_${sellLabel.replace('#', '')}.pdf`)
-
-      // Impresión térmica (impresora especial 80mm)
-      const payLabelThermal = expressPaymentMethod === "0" ? 'Efectivo' : expressPaymentMethod === "1" ? 'Tarjeta' : 'Transferencia'
-      setExpressReceipt({
-        receiptNumber: `EX-${sellLabel.replace('#', '')}`,
-        customerName: customer?.customerName || null,
-        date: new Date().toISOString(),
-        items: selectedItems.map(item => ({ id: `${item.stockId}`, name: item.productName, quantity: item.quantity, price: item.total })),
-        total,
-        paymentMethod: payLabelThermal,
-        discount: totalDiscount > 0 ? totalDiscount : undefined,
-      })
-      receiptRef.current?.print()
-
-      toast(synced
-        ? { title: "¡Factura Express!", description: `Venta ${sellLabel} generada` }
-        : { title: "Venta guardada sin conexión", description: `Venta ${sellLabel} guardada en este equipo. Se enviará sola cuando vuelva internet.` })
-      clearCart()
-      // Actualizar stock en memoria (evita recargar todo el inventario del POS)
-      setStocks(prev => prev
-        .map(s => {
-          const update = stockUpdates.find(u => u.id === s.id)
-          return update ? { ...s, currentQuantity: update.currentQuantity } : s
-        })
-        .filter(s => (s.currentQuantity ?? 0) > 0 && s.status === 1))
-    } catch (error) {
-      console.error(error)
-      toast({ title: "Error", description: "No se pudo generar la factura", variant: "destructive" })
-    } finally {
-      setProcessing(false)
-    }
-  }
-
-  // --- CARGAR FACTURA (sin PDF) ---
+  // --- ENVIAR A VENTAS DEL DÍA ---
   const handleCargarFactura = async () => {
-    setExpressModalOpen(false)
     setProcessing(true)
     try {
       // Validar stock de todos los productos ANTES de crear la venta
@@ -570,9 +530,12 @@ export default function SellsPage() {
       }
 
       toast(synced
-        ? { title: "Venta Cargada", description: `Venta ${sellLabel} cargada al historial. Pendiente de facturación.` }
+        ? { title: "Enviada a ventas del día", description: `Venta ${sellLabel}. Pendiente de facturación.` }
         : { title: "Venta guardada sin conexión", description: `Venta ${sellLabel} guardada en este equipo. Se enviará sola cuando vuelva internet.` })
       clearCart()
+      setCashReceived("")
+      setPaymentMethod("0")
+      loadDaySales()
       // Actualizar stock en memoria (evita recargar todo el inventario del POS)
       setStocks(prev => prev
         .map(s => {
@@ -588,6 +551,42 @@ export default function SellsPage() {
     }
   }
 
+  const handleCargarClick = () => {
+    if (selectedItems.length === 0) { toast({ title: "Carrito vacío", description: "Agrega productos", variant: "destructive" }); return }
+    if (!customerId) { toast({ title: "Cliente requerido", description: "Selecciona un cliente", variant: "destructive" }); return }
+    handleCargarFactura()
+  }
+
+  // Solo imprime lo que hay en pantalla: no registra la venta ni toca inventario
+  const handlePrint = () => {
+    const received = Number(cashReceived)
+    if (paymentMethod === "0" && received > 0 && received < total) {
+      toast({ title: "Efectivo insuficiente", description: "El efectivo recibido es menor que el total", variant: "destructive" })
+      return
+    }
+    const customer = customers.find(c => c.id.toString() === customerId) as any
+    setReceipt({
+      receiptNumber: "",
+      customerName: customer?.customerName || "Consumidor Final",
+      customerDocument: customer?.cedula || "222222222222",
+      date: new Date().toISOString(),
+      items: selectedItems.map((item, i) => ({
+        id: `${item.stockId}-${i}`,
+        code: item.productCode,
+        name: item.productName,
+        quantity: item.quantity,
+        unitPrice: item.price,
+        total: item.total,
+      })),
+      total,
+      paymentMethod: PAYMENT_METHODS[Number(paymentMethod)]?.name || "Efectivo",
+      discount: totalDiscount > 0 ? totalDiscount : undefined,
+      cashReceived: paymentMethod === "0" && received > 0 ? received : undefined,
+      cashier: session?.user_metadata?.full_name || session?.user_metadata?.name,
+    })
+    receiptRef.current?.print()
+  }
+
   // --- NEW CUSTOMER ---
   const handleCreateCustomer = async () => {
     if (!newCustomerForm.customerName) return
@@ -597,7 +596,7 @@ export default function SellsPage() {
         status: 1
       } as any)
       setCustomers(prev => [...prev, newC])
-      setFormData(prev => ({ ...prev, customerId: newC.id.toString() }))
+      setCustomerId(newC.id.toString())
       setIsNewCustomerOpen(false)
       setNewCustomerForm({ customerName: "", cedula: "", email: "", phone: "", address: "" })
       toast({ title: "Cliente Creado", description: `${newC.customerName} agregado.` })
@@ -662,13 +661,22 @@ export default function SellsPage() {
               <span className="bg-primary text-white text-[10px] px-1.5 py-0.5 rounded-full">{selectedItems.length}</span>
             )}
           </button>
+          <button
+            onClick={() => setActiveTab('day')}
+            className={cn(
+              "flex-1 flex items-center justify-center gap-2 text-sm font-bold transition-colors",
+              activeTab === 'day' ? "text-primary border-b-2 border-primary bg-gray-100" : "text-gray-500"
+            )}
+          >
+            <Receipt className="w-4 h-4" /> Del día
+          </button>
         </div>
 
         {/* LEFT PANEL: PRODUCT CATALOG */}
         <div className={cn(
-          "md:w-[55%] lg:w-[60%] flex flex-col p-4 md:p-6 gap-4 min-h-0 overflow-hidden border-r border-gray-200",
+          "md:w-[32%] flex flex-col p-4 md:p-3 gap-4 min-h-0 overflow-hidden border-r border-gray-200",
           "pt-4 md:pt-6",
-          activeTab === 'cart' ? "hidden md:flex" : "flex"
+          activeTab === 'products' ? "flex" : "hidden md:flex"
         )}>
           {/* Header Area */}
           <div className="flex flex-col gap-4">
@@ -706,7 +714,7 @@ export default function SellsPage() {
 
           {/* Product Grid */}
           <div className="flex-1 overflow-y-auto scrollbar-thin pb-4">
-            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 md:grid-cols-1 lg:grid-cols-2 2xl:grid-cols-3 gap-2">
               {visibleStocks.map((stock) => {
                 const isOutOfStock = (stock.currentQuantity ?? 0) <= 0
                 return (
@@ -716,7 +724,7 @@ export default function SellsPage() {
                   whileTap={isOutOfStock ? {} : { scale: 0.98 }}
                   onClick={() => {
                     if (isOutOfStock) return
-                    addProductToCart(stock);
+                    if (!addProductToCart(stock)) return
                     const { dismiss } = toast({
                       title: "✓ Producto agregado",
                       description: stock.products?.productName,
@@ -837,28 +845,24 @@ export default function SellsPage() {
           </div>
         </div>
 
-        {/* RIGHT PANEL: BILLING TABLE */}
-        <div className={cn(
-          "flex-1 bg-gray-50 flex flex-col min-h-0 md:h-full relative z-10",
-          activeTab === 'products' ? "hidden md:flex" : "flex"
+        {/* CENTRO: FACTURACIÓN */}
+        <section className={cn(
+          "flex-1 min-w-0 flex-col min-h-0 md:h-full bg-white border-r border-gray-200",
+          activeTab === 'cart' ? "flex" : "hidden md:flex"
         )}>
-
-          {/* Customer Bar */}
-          <div className="p-2 md:p-3 border-b border-gray-200 bg-white flex flex-col gap-2">
-            {/* Row 1: Title + Clear button */}
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
+          <div className="p-2 border-b border-gray-200 space-y-2">
+            <div className="flex items-center justify-between gap-1">
+              <div className="flex items-center gap-1.5">
                 <FileText className="w-4 h-4 text-green-600" />
-                <span className="text-sm font-bold text-gray-800">Factura Express</span>
+                <span className="text-sm font-bold text-gray-800">Facturación</span>
               </div>
-              <Button variant="ghost" size="sm" onClick={clearCart} className="text-red-500 hover:text-red-600 hover:bg-red-50 h-8 text-xs">
+              <Button variant="ghost" size="sm" onClick={clearCart} className="text-red-500 hover:text-red-600 hover:bg-red-50 h-7 px-2 text-xs">
                 <Trash2 className="w-3 h-3 mr-1" /> Limpiar
               </Button>
             </div>
-            {/* Row 2: Client selector */}
-            <div className="flex gap-2">
-              <Select value={formData.customerId} onValueChange={(val) => setFormData({ ...formData, customerId: val })}>
-                <SelectTrigger className="w-full bg-gray-50 border-gray-200 text-gray-800 h-9 text-sm">
+            <div className="flex gap-1">
+              <Select value={customerId} onValueChange={setCustomerId}>
+                <SelectTrigger className="w-full min-w-0 bg-gray-50 border-gray-200 text-gray-800 h-9 text-xs">
                   <SelectValue placeholder="Seleccionar Cliente..." />
                 </SelectTrigger>
                 <SelectContent className="bg-white border-gray-200 text-gray-800">
@@ -867,311 +871,223 @@ export default function SellsPage() {
                   ))}
                 </SelectContent>
               </Select>
-              <Dialog open={isNewCustomerOpen} onOpenChange={setIsNewCustomerOpen}>
-                <DialogTrigger asChild>
-                  <Button size="icon" variant="outline" className="bg-gray-50 border-gray-200 hover:bg-primary h-9 w-9 text-gray-800 shrink-0">
-                    <UserPlus className="w-4 h-4" />
+              <Button size="icon" variant="outline" onClick={() => setIsNewCustomerOpen(true)} className="bg-gray-50 border-gray-200 hover:bg-primary h-9 w-9 text-gray-800 shrink-0">
+                <UserPlus className="w-4 h-4" />
+              </Button>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto scrollbar-thin p-2 space-y-1.5">
+            {selectedItems.length === 0 && (
+              <div className="flex flex-col items-center justify-center h-40 text-gray-500 opacity-50">
+                <ShoppingCart className="w-8 h-8 mb-2" />
+                <p className="text-xs">Sin productos</p>
+              </div>
+            )}
+            {selectedItems.map((item, index) => (
+              <div key={`${item.stockId}-${index}`} className="rounded-lg border border-gray-200 bg-gray-50 p-2 space-y-1.5">
+                <div className="flex items-start justify-between gap-1">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-gray-800 leading-tight break-words">{item.productName}</p>
+                    <p className="text-[10px] text-gray-500">{item.productCode}</p>
+                  </div>
+                  <Button variant="ghost" size="icon" className="h-6 w-6 shrink-0 text-red-400 hover:text-red-500 hover:bg-red-50" onClick={() => removeItem(item)}>
+                    <Trash2 className="w-3.5 h-3.5" />
                   </Button>
-                </DialogTrigger>
-                <DialogContent className="bg-white border-gray-200 text-gray-800">
-                  <DialogHeader>
-                    <DialogTitle>Nuevo Cliente</DialogTitle>
-                    <DialogDescription>Ingresa los datos básicos para facturación.</DialogDescription>
-                  </DialogHeader>
-                  <div className="space-y-4 pt-4">
-                    <div className="space-y-2">
-                      <Label>Nombre Completo</Label>
-                      <Input
-                        value={newCustomerForm.customerName}
-                        onChange={(e) => setNewCustomerForm({ ...newCustomerForm, customerName: e.target.value })}
-                        className="bg-gray-50 border-gray-200"
-                      />
-                    </div>
-                    <div className="space-y-2">
-                      <Label>Teléfono / Celular</Label>
-                      <Input
-                        value={newCustomerForm.phone}
-                        onChange={(e) => setNewCustomerForm({ ...newCustomerForm, phone: e.target.value })}
-                        className="bg-gray-50 border-gray-200"
-                      />
-                    </div>
-                    <Button onClick={handleCreateCustomer} className="w-full bg-primary hover:bg-primary/90">Guardar Cliente</Button>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <div className="flex items-center">
+                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => updateQuantity(item, -1)}><Minus className="w-3 h-3" /></Button>
+                    <Input
+                      type="number"
+                      aria-label="Cantidad"
+                      className="w-11 h-6 bg-white border-gray-200 text-center text-[11px] p-0"
+                      value={item.quantity}
+                      onChange={(e) => updateQuantity(item, (parseInt(e.target.value) || 0) - item.quantity)}
+                    />
+                    <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => updateQuantity(item, 1)}><Plus className="w-3 h-3" /></Button>
                   </div>
-                </DialogContent>
-              </Dialog>
-
-              {/* Express Invoice Modal */}
-              <Dialog open={expressModalOpen} onOpenChange={setExpressModalOpen}>
-                <DialogContent className="bg-white border-gray-200 text-gray-800 max-w-md">
-                  <DialogHeader>
-                    <DialogTitle className="flex items-center gap-2">
-                      <FileText className="w-5 h-5 text-green-600" />
-                      Factura Express
-                    </DialogTitle>
-                  </DialogHeader>
-
-                  <div className="space-y-3">
-                    <div className="bg-gray-50 rounded-lg p-3 border border-gray-200">
-                      <p className="text-xs text-gray-500 mb-1">Cliente</p>
-                      <p className="text-sm font-bold text-gray-800">
-                        {customers.find(c => c.id.toString() === formData.customerId)?.customerName || 'Consumidor Final'}
-                      </p>
-                    </div>
-
-                    <div className="max-h-40 overflow-y-auto space-y-1">
-                      {selectedItems.map((item, i) => (
-                        <div key={i} className="flex justify-between items-center text-xs py-1.5 px-2 bg-gray-50 rounded">
-                          <span className="text-gray-700 truncate flex-1">{item.productName}</span>
-                          <span className="text-gray-500 mx-2">{item.quantity}x</span>
-                          <span className="font-bold text-gray-800">${item.total.toLocaleString()}</span>
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <Label className="text-xs text-gray-500">Método de pago</Label>
-                      <Select value={expressPaymentMethod} onValueChange={setExpressPaymentMethod}>
-                        <SelectTrigger className="bg-gray-50 border-gray-200 h-9 text-sm">
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent className="bg-white border-gray-200">
-                          <SelectItem value="0">Efectivo</SelectItem>
-                          <SelectItem value="1">Tarjeta</SelectItem>
-                          <SelectItem value="2">Transferencia</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-
-                    <div className="flex justify-between items-center pt-2 border-t border-gray-200">
-                      <span className="text-sm font-bold text-gray-800">TOTAL</span>
-                      <span className="text-lg font-black text-green-600">${total.toLocaleString()}</span>
-                    </div>
+                  <Input
+                    type="number"
+                    aria-label="Precio unitario"
+                    title="Precio unitario"
+                    min={0}
+                    className="w-20 h-6 bg-white border-gray-200 text-right text-[11px] px-1"
+                    value={item.price}
+                    onChange={(e) => updatePrice(item, parseFloat(e.target.value) || 0)}
+                  />
+                  <div className="flex items-center gap-0.5">
+                    <Input
+                      type="number"
+                      aria-label="Descuento en porcentaje"
+                      min={0}
+                      max={100}
+                      placeholder="0"
+                      className="w-10 h-6 bg-white border-gray-200 text-center text-[11px] p-0"
+                      value={item.discountPercent === 0 ? "" : item.discountPercent}
+                      onChange={(e) => updateDiscount(item, parseFloat(e.target.value) || 0)}
+                    />
+                    <span className="text-[10px] text-gray-500">%</span>
                   </div>
-
-                  <DialogFooter className="gap-2">
-                    <Button variant="ghost" onClick={() => setExpressModalOpen(false)} className="text-gray-500">
-                      Cancelar
-                    </Button>
-                    <Button onClick={confirmExpressSale} className="bg-green-600 hover:bg-green-700 text-white font-bold">
-                      <FileText className="w-4 h-4 mr-2" />
-                      Confirmar + PDF
-                    </Button>
-                  </DialogFooter>
-                </DialogContent>
-              </Dialog>
-            </div>
+                  <span className="ml-auto text-xs font-bold text-green-600">${item.total.toLocaleString()}</span>
+                </div>
+              </div>
+            ))}
           </div>
 
-          {/* Table Area */}
-          <div className="flex-1 overflow-auto bg-white p-2 md:p-3">
-
-            {/* ===== MOBILE VIEW: Cards (hidden on md+) ===== */}
-            <div className="flex flex-col gap-3 md:hidden">
-              {selectedItems.length === 0 ? (
-                <div className="flex flex-col items-center justify-center h-48 text-gray-500 opacity-50">
-                  <ShoppingCart className="w-10 h-10 mb-2" />
-                  <p className="text-sm">No hay productos en la factura</p>
-                </div>
-              ) : (
-                selectedItems.map((item, index) => (
-                  <div key={`mobile-${item.stockId}-${index}`} className="rounded-xl border border-gray-200 bg-gray-50 p-4 flex flex-col gap-3">
-                    {/* Card Header */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex-1 min-w-0">
-                        <p className="text-gray-800 font-bold text-sm leading-snug line-clamp-2">{item.productName}</p>
-                        <p className="text-gray-500 text-xs mt-0.5">{item.productCode} · {item.unit}</p>
-                      </div>
-                      <Button variant="ghost" size="icon" className="h-8 w-8 text-red-500 hover:text-red-600 hover:bg-red-50 shrink-0 -mt-1 -mr-1" onClick={() => removeItem(index)}>
-                        <Trash2 className="w-4 h-4" />
-                      </Button>
-                    </div>
-                    {/* Card Body: Qty + Price */}
-                    <div className="grid grid-cols-2 gap-3 text-xs">
-                      <div className="flex flex-col gap-1.5">
-                        <span className="text-gray-500 font-medium">Cantidad</span>
-                        <div className="flex items-center gap-1.5">
-                          <Button variant="ghost" size="icon" className="h-7 w-7 border border-gray-200 rounded-md shrink-0" onClick={() => updateQuantity(index, -1)}><Minus className="w-3 h-3" /></Button>
-                          <Input
-                            type="number"
-                            className="w-12 h-7 bg-gray-50 border-gray-200 text-center text-xs p-0"
-                            value={item.quantity}
-                            onChange={(e) => { const val = parseInt(e.target.value) || 0; updateQuantity(index, val - item.quantity) }}
-                          />
-                          <Button variant="ghost" size="icon" className="h-7 w-7 border border-gray-200 rounded-md shrink-0" onClick={() => updateQuantity(index, 1)}><Plus className="w-3 h-3" /></Button>
-                        </div>
-                      </div>
-                      <div className="flex flex-col gap-1.5">
-                        <span className="text-gray-500 font-medium">P. Unitario</span>
-                        <Input
-                          type="number"
-                          className="h-7 bg-gray-50 border-gray-200 text-sm font-semibold p-1"
-                          value={item.price}
-                          min={0}
-                          onChange={(e) => updatePrice(index, parseFloat(e.target.value) || 0)}
-                        />
-                      </div>
-                    </div>
-                    {/* Discount row */}
-                    {item.discountPercent > 0 && (
-                      <div className="flex items-center justify-between bg-primary/5 border border-primary/20 rounded-lg px-3 py-2">
-                        <span className="text-xs text-gray-500">Descuento aplicado</span>
-                        <span className="text-xs font-bold text-primary">{item.discountPercent}%</span>
-                      </div>
-                    )}
-                    {/* Card Footer: Total */}
-                    <div className="flex items-center justify-between pt-2 border-t border-gray-200">
-                      <span className="text-gray-500 text-xs">Total</span>
-                      <span className="text-green-600 font-bold text-base">${item.total.toLocaleString()}</span>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-
-            {/* ===== DESKTOP VIEW: Table (hidden on mobile) ===== */}
-            <div className="hidden md:block rounded-lg border border-gray-200 overflow-hidden">
-              <Table>
-                <TableHeader className="bg-gray-50">
-                  <TableRow className="hover:bg-transparent border-gray-200">
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3 w-[90px]">Ref</TableHead>
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3">Producto</TableHead>
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3 text-center w-[70px]">Cant.</TableHead>
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3 text-center w-[50px]">U.M.</TableHead>
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3 text-right">P. Unitario</TableHead>
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3 text-center w-[80px]">% Desc.</TableHead>
-                    <TableHead className="text-gray-700 font-bold text-[11px] py-2 px-3 text-right">Total</TableHead>
-                    <TableHead className="w-[40px]"></TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {selectedItems.map((item, index) => (
-                    <TableRow key={`${item.stockId}-${index}`} className="hover:bg-gray-50 border-gray-200">
-                      <TableCell className="font-medium text-gray-700 text-[11px] py-1.5 px-3">{item.productCode}</TableCell>
-                      <TableCell className="text-gray-700 text-[11px] py-1.5 px-3 whitespace-normal break-words" title={item.productName}>
-                        {item.productName}
-                      </TableCell>
-                      <TableCell className="text-center py-1.5 px-3">
-                        <div className="flex items-center justify-center gap-1">
-                          <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => updateQuantity(index, -1)}>
-                            <Minus className="w-3 h-3" />
-                          </Button>
-                          <Input
-                            type="number"
-                            className="w-12 h-6 bg-gray-50 border-gray-200 text-center text-[11px] p-0"
-                            value={item.quantity}
-                            onChange={(e) => {
-                              const val = parseInt(e.target.value) || 0
-                              updateQuantity(index, val - item.quantity)
-                            }}
-                          />
-                          <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => updateQuantity(index, 1)}>
-                            <Plus className="w-3 h-3" />
-                          </Button>
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-center text-[11px] text-gray-500 py-1.5 px-3">{item.unit}</TableCell>
-                      <TableCell className="text-right py-1.5 px-3">
-                        <Input
-                          type="number"
-                          className="w-20 h-6 bg-gray-50 border-gray-200 text-right text-[11px] p-0"
-                          value={item.price}
-                          min={0}
-                          onChange={(e) => updatePrice(index, parseFloat(e.target.value) || 0)}
-                        />
-                      </TableCell>
-                      <TableCell className="text-center py-1.5 px-3">
-                        <Input
-                          type="number"
-                          className="w-14 h-6 bg-gray-50 border-gray-200 text-center text-[11px] p-0"
-                          value={item.discountPercent === 0 ? "" : item.discountPercent}
-                          placeholder="0"
-                          max={100}
-                          min={0}
-                          onChange={(e) => updateDiscount(index, parseFloat(e.target.value) || 0)}
-                        />
-                      </TableCell>
-                      <TableCell className="text-right font-bold text-green-600 text-[11px] py-1.5 px-3">
-                        ${item.total.toLocaleString()}
-                      </TableCell>
-                      <TableCell className="py-1.5 px-2">
-                        <Button variant="ghost" size="icon" className="h-6 w-6 text-red-400 hover:text-red-300 hover:bg-red-500/10" onClick={() => removeItem(index)}>
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                  {selectedItems.length === 0 && (
-                    <TableRow className="hover:bg-transparent">
-                      <TableCell colSpan={8} className="h-40 text-center text-gray-500">
-                        <div className="flex flex-col items-center justify-center gap-2 opacity-50">
-                          <ShoppingCart className="w-8 h-8" />
-                          <p className="text-xs">Sin productos</p>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
-            </div>
-          </div>
-
-          {/* Summary & Actions */}
-          <div className="p-2 md:p-3 bg-white border-t border-gray-200 space-y-2 shadow-sm">
-
-            {/* Totals */}
-            <div className="bg-gray-100 rounded-xl p-3 space-y-2 border border-gray-200">
-              <div className="flex justify-between w-full text-sm text-gray-400">
-                <span>Subtotal</span>
-                <span>${subtotal.toLocaleString()}</span>
+          <div className="p-2 border-t border-gray-200 space-y-1.5">
+            {totalDiscount > 0 && (
+              <div className="flex justify-between text-xs text-gray-500">
+                <span>Descuento</span>
+                <span>- ${totalDiscount.toLocaleString()}</span>
               </div>
-              {totalDiscount > 0 && (
-                <div className="flex justify-between w-full text-sm text-yellow-400">
-                  <span>Descuento</span>
-                  <span>- ${totalDiscount.toLocaleString()}</span>
-                </div>
-              )}
-              <div className="flex flex-wrap justify-between w-full gap-1 text-lg md:text-2xl font-bold text-gray-800 pt-2 border-t border-gray-200">
-                <span className="text-base md:text-xl">Total</span>
-                <span className="text-green-600">${total.toLocaleString()}</span>
-              </div>
+            )}
+            <div className="flex justify-between items-baseline font-bold text-gray-800">
+              <span className="text-sm">Total</span>
+              <span className="text-xl text-green-600">${total.toLocaleString()}</span>
             </div>
-
-            {/* Cargar Factura Button - SECUNDARIO */}
+            <Select value={paymentMethod} onValueChange={setPaymentMethod}>
+              <SelectTrigger aria-label="Método de pago" className="w-full bg-gray-50 border-gray-200 text-gray-800 h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="bg-white border-gray-200 text-gray-800">
+                {PAYMENT_METHODS.map(m => (
+                  <SelectItem key={m.id} value={m.id}>{m.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {paymentMethod === "0" && (
+              <div className="flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={0}
+                  aria-label="Efectivo recibido"
+                  placeholder="Efectivo recibido (opcional)"
+                  className="h-8 bg-gray-50 border-gray-200 text-xs"
+                  value={cashReceived}
+                  onChange={(e) => setCashReceived(e.target.value)}
+                />
+                {Number(cashReceived) >= total && total > 0 && (
+                  <span className="text-xs font-bold text-gray-800 shrink-0">Cambio ${(Number(cashReceived) - total).toLocaleString()}</span>
+                )}
+              </div>
+            )}
             <Button
-              size="lg"
               variant="outline"
-              className="w-full font-bold h-11 rounded-xl border-2 border-primary/30 text-primary hover:bg-primary hover:text-white transition-all"
-              onClick={() => {
-                if (selectedItems.length === 0) { toast({ title: "Carrito vacío", description: "Agrega productos", variant: "destructive" }); return }
-                if (!formData.customerId) { toast({ title: "Cliente requerido", description: "Selecciona un cliente", variant: "destructive" }); return }
-                handleCargarFactura()
-              }}
-              disabled={processing || selectedItems.length === 0 || !formData.customerId}
+              className="w-full font-bold h-9 rounded-lg border-2 border-primary/30 text-primary hover:bg-primary hover:text-white"
+              onClick={handlePrint}
+              disabled={processing || selectedItems.length === 0}
             >
-              <Receipt className="w-5 h-5 mr-2" />
-              Cargar Factura
+              <FileText className="w-4 h-4 mr-2" />
+              Imprimir factura
             </Button>
-
-            {/* Factura Express Button - PRINCIPAL */}
             <Button
-              size="lg"
-              className="w-full font-bold h-11 rounded-xl shadow-lg transition-all bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-700 hover:to-emerald-700 shadow-green-500/25"
-              onClick={handleExpressCheckout}
-              disabled={processing || selectedItems.length === 0 || !formData.customerId}
+              className="w-full font-bold h-11 rounded-lg bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-700 hover:to-emerald-700"
+              onClick={handleCargarClick}
+              disabled={processing || selectedItems.length === 0 || !customerId}
             >
               {processing ? (
                 <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
               ) : (
                 <>
-                  <FileText className="w-5 h-5 mr-2" />
-                  Factura Express
+                  <Receipt className="w-4 h-4 mr-2" />
+                  Enviar a ventas del día
                 </>
               )}
             </Button>
           </div>
-        </div>
+        </section>
+
+        {/* DERECHA: HISTORIAL DE VENTAS DEL DÍA */}
+        <section className={cn(
+          "flex-1 min-w-0 flex-col min-h-0 md:h-full bg-gray-50",
+          activeTab === 'day' ? "flex" : "hidden md:flex"
+        )}>
+          <div className="p-3 border-b border-gray-200 bg-white flex items-center justify-between gap-2">
+            <span className="text-sm font-bold text-gray-800">Ventas del día</span>
+            <span className="text-xs text-gray-500">{dayEntries.length} ventas</span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto scrollbar-thin p-2 space-y-1.5">
+            {dayEntries.length === 0 && (
+              <p className="text-xs text-gray-500 text-center py-10">Todavía no hay ventas hoy</p>
+            )}
+            {dayEntries.map(entry => (
+              <div key={entry.key} className="rounded-lg border border-gray-200 bg-white">
+                <button type="button" onClick={() => toggleSale(entry.key, entry.saleId)} className="w-full text-left p-2 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-gray-800 truncate">{entry.title} · {entry.customer}</p>
+                    <p className="text-[10px] text-gray-500">
+                      {new Date(entry.time).toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })} · {PAYMENT_METHODS[entry.payment]?.name ?? "Otro"}
+                      {entry.queued && <span className="text-amber-600 font-bold"> · sin enviar</span>}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span className="text-sm font-bold text-green-600">${(entry.total || 0).toLocaleString()}</span>
+                    <ChevronDown className={cn("w-4 h-4 text-gray-400 transition-transform", openSaleId === entry.key && "rotate-180")} />
+                  </div>
+                </button>
+                {openSaleId === entry.key && (
+                  <div className="border-t border-gray-100 p-2 space-y-1">
+                    {!entry.lines && <p className="text-[11px] text-gray-500">Cargando...</p>}
+                    {entry.lines?.map((line, i) => (
+                      <div key={i} className="flex justify-between gap-2 text-[11px] text-gray-700">
+                        <span className="min-w-0 break-words">{line.quantity} x {line.name}</span>
+                        <span className="shrink-0">${(line.total || 0).toLocaleString()}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="p-3 border-t border-gray-200 bg-white flex justify-between items-baseline font-bold text-gray-800">
+            <span className="text-sm">Total del día</span>
+            <span className="text-xl text-green-600">${dayTotal.toLocaleString()}</span>
+          </div>
+          <div className="px-3 pb-3 bg-white">
+            <Button
+              className="w-full font-bold h-11 rounded-lg"
+              onClick={() => router.push("/sales-history")}
+              disabled={dayEntries.length === 0}
+            >
+              Mandar a facturación histórica
+            </Button>
+          </div>
+        </section>
+
+        {/* Modales: fuera de las columnas para no cambiar la factura activa */}
+        <Dialog open={isNewCustomerOpen} onOpenChange={setIsNewCustomerOpen}>
+          <DialogContent className="bg-white border-gray-200 text-gray-800">
+            <DialogHeader>
+              <DialogTitle>Nuevo Cliente</DialogTitle>
+              <DialogDescription>Ingresa los datos básicos para facturación.</DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4 pt-4">
+              <div className="space-y-2">
+                <Label>Nombre Completo</Label>
+                <Input
+                  value={newCustomerForm.customerName}
+                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, customerName: e.target.value })}
+                  className="bg-gray-50 border-gray-200"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label>Teléfono / Celular</Label>
+                <Input
+                  value={newCustomerForm.phone}
+                  onChange={(e) => setNewCustomerForm({ ...newCustomerForm, phone: e.target.value })}
+                  className="bg-gray-50 border-gray-200"
+                />
+              </div>
+              <Button onClick={handleCreateCustomer} className="w-full bg-primary hover:bg-primary/90">Guardar Cliente</Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
       </main>
-      <ReceiptPrint ref={receiptRef} data={expressReceipt} />
+      <ReceiptPrint ref={receiptRef} data={receipt} />
     </div>
   )
 }

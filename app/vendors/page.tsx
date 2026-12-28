@@ -102,7 +102,15 @@ export default function VendorsPage() {
 
     try {
       if (editingVendor) {
-        await repository.update(editingVendor.id, formData)
+        // Solo se envían los campos modificados: cambiar el nombre no toca ni exige el resto
+        const changes = Object.fromEntries(
+          Object.entries(formData).filter(
+            ([key, value]) => value !== (editingVendor[key as keyof typeof formData] ?? ""),
+          ),
+        )
+        if (Object.keys(changes).length > 0) {
+          await repository.update(editingVendor.id, changes)
+        }
       } else {
         await repository.create(formData as any)
       }
@@ -144,7 +152,7 @@ export default function VendorsPage() {
     setEditingVendor(vendor)
     setFormData({
       name: vendor.name,
-      phone: vendor.phone,
+      phone: vendor.phone || "",
       email: vendor.email || "",
       address: vendor.address || "",
       nit: vendor.nit || "",
@@ -206,12 +214,11 @@ export default function VendorsPage() {
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="phone">Teléfono *</Label>
+                    <Label htmlFor="phone">Teléfono</Label>
                     <Input
                       id="phone"
                       value={formData.phone}
                       onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
-                      required
                       className="bg-background"
                     />
                   </div>
@@ -238,7 +245,7 @@ export default function VendorsPage() {
                     <Label htmlFor="email">Email</Label>
                     <Input
                       id="email"
-                      type="email"
+                      inputMode="email"
                       value={formData.email}
                       onChange={(e) => setFormData({ ...formData, email: e.target.value })}
                       className="bg-background"
