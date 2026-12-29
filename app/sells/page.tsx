@@ -23,7 +23,7 @@ import { CustomersRepository } from "@/lib/repositories/customersRepository"
 import { StocksRepository } from "@/lib/repositories/stocksRepository"
 import { CategoriesRepository } from "@/lib/repositories/categoriesRepository"
 import { CartsRepository } from "@/lib/repositories/cartsRepository"
-import { Plus, Trash2, Search, Package, UserPlus, CreditCard, Banknote, Minus, ShoppingCart, RefreshCcw, ChevronDown, FileText, Receipt } from "lucide-react"
+import { Plus, Trash2, Search, Package, UserPlus, CreditCard, Banknote, Minus, ShoppingCart, RefreshCcw, FileText, Receipt } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import { useRouter } from "next/navigation"
 import { motion, AnimatePresence } from "framer-motion"
@@ -48,7 +48,7 @@ interface SellItem {
   availableStock: number
 }
 
-type SaleLine = { name: string; quantity: number; total: number }
+type SaleLine = { id?: number; name: string; quantity: number; total: number }
 
 // --- CONSTANTS ---
 const PAYMENT_METHODS = [
@@ -138,8 +138,9 @@ export default function SellsPage() {
           cartsRepository.getOrCreate(),
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 4000)),
         ])
-        if (pendingCart && Array.isArray(pendingCart.items) && pendingCart.items.length > 0) {
-          setSelectedItems(pendingCart.items)
+        if (pendingCart) {
+          // La nube manda aunque esté vacía: así no revive una venta ya enviada desde otra ventana o equipo
+          setSelectedItems(Array.isArray(pendingCart.items) ? pendingCart.items : [])
           if (pendingCart.customerId) {
             setFormData(prev => ({ ...prev, customerId: pendingCart.customerId?.toString() || "" }))
           }
@@ -147,7 +148,7 @@ export default function SellsPage() {
             setGlobalDiscount(pendingCart.globalDiscount)
           }
         } else {
-          // Fallback: intentar cargar de localStorage si la DB está vacía
+          // Sin carrito en la nube o sin poder leerlo: se usa la copia local
           setSelectedItems(readLocal())
         }
       } catch (err) {
@@ -357,9 +358,18 @@ export default function SellsPage() {
   const updateDiscount = (item: SellItem, discount: number) =>
     patchItem(item, { discountPercent: Math.max(0, Math.min(100, discount)) })
 
+  // El borrado se guarda de inmediato (sin esperar el guardado diferido), para que la factura
+  // ya enviada no reaparezca si se cambia de pantalla o se abre en otro equipo
   const clearCart = () => {
     setSelectedItems([])
     setCustomerId("")
+    localStorage.setItem("natus_cart", "[]")
+    localStorage.setItem("natus_cart_customer", "")
+    localStorage.setItem("natus_cart_dirty", "1")
+    cartsRepository
+      .save({ userId: "", items: [], customerId: null, sellDate: todayLocalISO(), paymentMethod: 0, globalDiscount, documentType })
+      .then(() => localStorage.removeItem("natus_cart_dirty"))
+      .catch(err => console.error("Error clearing cart in DB:", err)) // queda marcado y se sube después
   }
 
   // --- CALCULATIONS ---
@@ -370,7 +380,7 @@ export default function SellsPage() {
   const [paymentMethod, setPaymentMethod] = useState("0")
   const [daySales, setDaySales] = useState<any[]>([])
   const [outboxItems, setOutboxItems] = useState<OutboxItem[]>([])
-  const [openSaleId, setOpenSaleId] = useState<string | null>(null)
+  const [removing, setRemoving] = useState(false)
   const [saleLines, setSaleLines] = useState<Record<string, SaleLine[]>>({})
 
   const loadDaySales = async () => {
@@ -379,10 +389,26 @@ export default function SellsPage() {
       const list = await sellsRepository.list({ from: today, to: today })
       setDaySales(list)
       cacheSet("pos:daysales", { date: today, list })
+
+      const rows = await sellsRepository.listDetails(list.map(sale => sale.id))
+      const lines: Record<string, SaleLine[]> = {}
+      for (const sale of list) lines[String(sale.id)] = []
+      for (const d of rows) {
+        lines[String(d.sell_id)]?.push({
+          id: d.id,
+          name: d.stock?.product?.product_name || "Producto",
+          quantity: d.sold_quantity,
+          total: d.total_sold_price,
+        })
+      }
+      setSaleLines(lines)
+      cacheSet("pos:daylines", { date: today, lines })
     } catch (err) {
       console.error("Error loading day sales:", err)
       const cached = await cacheGet<{ date: string; list: any[] }>("pos:daysales")
       if (cached?.value.date === today) setDaySales(cached.value.list)
+      const cachedLines = await cacheGet<{ date: string; lines: Record<string, SaleLine[]> }>("pos:daylines")
+      if (cachedLines?.value.date === today) setSaleLines(cachedLines.value.lines)
     }
   }
 
@@ -402,22 +428,66 @@ export default function SellsPage() {
     loadDaySales()
   }, [queuedSales.length])
 
-  const toggleSale = async (key: string, saleId?: number) => {
-    setOpenSaleId(openSaleId === key ? null : key)
-    if (openSaleId === key || !saleId) return
+  // Quita unidades de una venta ya enviada: devuelve inventario y recalcula el total
+  const removeFromSale = async (saleId: number, lineId: number, units: "one" | "all") => {
+    if (removing) return
+    setRemoving(true)
     try {
+      // Se relee la venta: pudo cambiar o cerrarse desde otro equipo
       const sale = await sellsRepository.getWithDetails(saleId)
-      setSaleLines(prev => ({
-        ...prev,
-        [key]: (sale.details || []).map((d: any) => ({
-          name: d.stock?.product?.productName || "Producto",
-          quantity: d.soldQuantity,
-          total: d.totalSoldPrice,
-        })),
-      }))
+      if (sale.paymentStatus !== 0) {
+        toast({ title: "No se puede modificar", description: "Esta venta ya fue cerrada o anulada", variant: "destructive" })
+        return
+      }
+      const detail: any = sale.details.find(d => d.id === lineId)
+      if (!detail) return
+      const removed = units === "all" ? detail.soldQuantity : 1
+      const left = detail.soldQuantity - removed
+      const name = detail.stock?.product?.productName || "Producto"
+      if (!confirm(`¿Retirar ${removed} x ${name} de la venta #${saleId}?`)) return
+
+      const share = (value: number) => Math.round(((value || 0) / detail.soldQuantity) * left)
+      if (left === 0) {
+        await sellsRepository.removeDetail(lineId)
+      } else {
+        await sellsRepository.updateDetail(lineId, {
+          soldQuantity: left,
+          totalBuyPrice: share(detail.totalBuyPrice),
+          totalSoldPrice: share(detail.totalSoldPrice),
+          discountAmount: share(detail.discountAmount),
+        })
+      }
+
+      // Confirmar que la línea sí cambió antes de devolver inventario
+      const after = await sellsRepository.getWithDetails(saleId)
+      const current: any = after.details.find(d => d.id === lineId)
+      if ((current?.soldQuantity ?? 0) !== left) throw new Error("La venta no se pudo modificar")
+
+      const stock = await stocksRepository.getById(detail.stockId)
+      if (stock) {
+        const currentQuantity = (stock.currentQuantity || 0) + removed
+        await stocksRepository.update(detail.stockId, { currentQuantity } as any)
+        setStocks(prev => prev.some(s => s.id === detail.stockId)
+          ? prev.map(s => (s.id === detail.stockId ? { ...s, currentQuantity } : s))
+          : prev)
+      }
+
+      const totalAmount = after.details.reduce((acc: number, d: any) => acc + (d.totalSoldPrice || 0), 0)
+      const discountAmount = after.details.reduce((acc: number, d: any) => acc + (d.discountAmount || 0), 0)
+      // Sin productos la venta queda anulada
+      await sellsRepository.update(saleId, {
+        totalAmount,
+        paidAmount: totalAmount,
+        discountAmount,
+        ...(after.details.length === 0 ? { paymentStatus: 3 } : {}),
+      } as any)
+      toast({ title: "Producto retirado", description: `${removed} x ${name}` })
     } catch (err) {
-      console.error("Error loading sale detail:", err)
-      toast({ title: "Sin conexión", description: "No se pudo cargar el detalle de la venta", variant: "destructive" })
+      console.error("Error removing product:", err)
+      toast({ title: "Error", description: "No se pudo retirar el producto. Revisa la venta en el historial.", variant: "destructive" })
+    } finally {
+      await loadDaySales()
+      setRemoving(false)
     }
   }
 
@@ -433,6 +503,7 @@ export default function SellsPage() {
         total: p.totalAmount,
         payment: p.paymentMethod,
         queued: true,
+        editable: false,
         lines: p.details.map(d => ({
           name: stocks.find(st => st.id === d.stockId)?.products?.productName || "Producto",
           quantity: d.soldQuantity,
@@ -449,13 +520,19 @@ export default function SellsPage() {
       total: sale.totalAmount,
       payment: sale.paymentMethod,
       queued: false,
+      editable: sale.paymentStatus === 0,
       lines: saleLines[String(sale.id)],
     })),
   ]
   const dayTotal = dayEntries.reduce((acc, e) => acc + (e.total || 0), 0)
+  const dayGroups = Object.entries(
+    dayEntries.reduce<Record<string, typeof dayEntries>>((groups, e) => {
+      (groups[e.customer] ??= []).push(e)
+      return groups
+    }, {}),
+  )
 
   // --- TIQUETE ---
-  const [cashReceived, setCashReceived] = useState("")
   const [receipt, setReceipt] = useState<ReceiptData | null>(null)
   const receiptRef = useRef<ReceiptPrintHandle>(null)
 
@@ -533,7 +610,6 @@ export default function SellsPage() {
         ? { title: "Enviada a ventas del día", description: `Venta ${sellLabel}. Pendiente de facturación.` }
         : { title: "Venta guardada sin conexión", description: `Venta ${sellLabel} guardada en este equipo. Se enviará sola cuando vuelva internet.` })
       clearCart()
-      setCashReceived("")
       setPaymentMethod("0")
       loadDaySales()
       // Actualizar stock en memoria (evita recargar todo el inventario del POS)
@@ -559,11 +635,6 @@ export default function SellsPage() {
 
   // Solo imprime lo que hay en pantalla: no registra la venta ni toca inventario
   const handlePrint = () => {
-    const received = Number(cashReceived)
-    if (paymentMethod === "0" && received > 0 && received < total) {
-      toast({ title: "Efectivo insuficiente", description: "El efectivo recibido es menor que el total", variant: "destructive" })
-      return
-    }
     const customer = customers.find(c => c.id.toString() === customerId) as any
     setReceipt({
       receiptNumber: "",
@@ -581,7 +652,6 @@ export default function SellsPage() {
       total,
       paymentMethod: PAYMENT_METHODS[Number(paymentMethod)]?.name || "Efectivo",
       discount: totalDiscount > 0 ? totalDiscount : undefined,
-      cashReceived: paymentMethod === "0" && received > 0 ? received : undefined,
       cashier: session?.user_metadata?.full_name || session?.user_metadata?.name,
     })
     receiptRef.current?.print()
@@ -956,22 +1026,6 @@ export default function SellsPage() {
                 ))}
               </SelectContent>
             </Select>
-            {paymentMethod === "0" && (
-              <div className="flex items-center gap-2">
-                <Input
-                  type="number"
-                  min={0}
-                  aria-label="Efectivo recibido"
-                  placeholder="Efectivo recibido (opcional)"
-                  className="h-8 bg-gray-50 border-gray-200 text-xs"
-                  value={cashReceived}
-                  onChange={(e) => setCashReceived(e.target.value)}
-                />
-                {Number(cashReceived) >= total && total > 0 && (
-                  <span className="text-xs font-bold text-gray-800 shrink-0">Cambio ${(Number(cashReceived) - total).toLocaleString()}</span>
-                )}
-              </div>
-            )}
             <Button
               variant="outline"
               className="w-full font-bold h-9 rounded-lg border-2 border-primary/30 text-primary hover:bg-primary hover:text-white"
@@ -1012,32 +1066,42 @@ export default function SellsPage() {
             {dayEntries.length === 0 && (
               <p className="text-xs text-gray-500 text-center py-10">Todavía no hay ventas hoy</p>
             )}
-            {dayEntries.map(entry => (
-              <div key={entry.key} className="rounded-lg border border-gray-200 bg-white">
-                <button type="button" onClick={() => toggleSale(entry.key, entry.saleId)} className="w-full text-left p-2 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-gray-800 truncate">{entry.title} · {entry.customer}</p>
-                    <p className="text-[10px] text-gray-500">
-                      {new Date(entry.time).toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })} · {PAYMENT_METHODS[entry.payment]?.name ?? "Otro"}
+            {dayGroups.map(([customerName, entries]) => (
+              <div key={customerName} className="rounded-lg border border-gray-200 bg-white overflow-hidden">
+                <div className="flex items-center justify-between gap-2 bg-gray-100 px-2 py-1.5">
+                  <span className="text-xs font-bold text-gray-800 truncate">{customerName}</span>
+                  <span className="text-sm font-bold text-green-600 shrink-0">
+                    ${entries.reduce((acc, e) => acc + (e.total || 0), 0).toLocaleString()}
+                  </span>
+                </div>
+                {entries.map(entry => (
+                  <div key={entry.key} className="border-t border-gray-200 px-2 py-1.5">
+                    <p className="text-[10px] text-gray-500 mb-1">
+                      {entry.title} · {new Date(entry.time).toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })} · {PAYMENT_METHODS[entry.payment]?.name ?? "Otro"}
                       {entry.queued && <span className="text-amber-600 font-bold"> · sin enviar</span>}
+                      {!entry.queued && !entry.editable && <span className="font-bold"> · cerrada</span>}
                     </p>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <span className="text-sm font-bold text-green-600">${(entry.total || 0).toLocaleString()}</span>
-                    <ChevronDown className={cn("w-4 h-4 text-gray-400 transition-transform", openSaleId === entry.key && "rotate-180")} />
-                  </div>
-                </button>
-                {openSaleId === entry.key && (
-                  <div className="border-t border-gray-100 p-2 space-y-1">
                     {!entry.lines && <p className="text-[11px] text-gray-500">Cargando...</p>}
                     {entry.lines?.map((line, i) => (
-                      <div key={i} className="flex justify-between gap-2 text-[11px] text-gray-700">
-                        <span className="min-w-0 break-words">{line.quantity} x {line.name}</span>
+                      <div key={line.id ?? i} className="flex items-center justify-between gap-2 py-0.5 text-[11px] text-gray-700">
+                        <span className="min-w-0 flex-1 break-words">{line.quantity} x {line.name}</span>
                         <span className="shrink-0">${(line.total || 0).toLocaleString()}</span>
+                        {entry.editable && line.id !== undefined && (
+                          <div className="flex shrink-0">
+                            {line.quantity > 1 && (
+                              <Button variant="ghost" size="icon" aria-label={`Retirar una unidad de ${line.name}`} title="Retirar una unidad" disabled={removing} className="h-6 w-6" onClick={() => removeFromSale(entry.saleId!, line.id!, "one")}>
+                                <Minus className="w-3 h-3" />
+                              </Button>
+                            )}
+                            <Button variant="ghost" size="icon" aria-label={`Retirar ${line.name}`} title="Retirar producto" disabled={removing} className="h-6 w-6 text-red-400 hover:text-red-500 hover:bg-red-50" onClick={() => removeFromSale(entry.saleId!, line.id!, "all")}>
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </Button>
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
-                )}
+                ))}
               </div>
             ))}
           </div>

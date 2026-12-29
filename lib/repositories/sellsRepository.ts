@@ -102,6 +102,24 @@ export class SellsRepository {
     }
   }
 
+  /** Líneas de varias ventas en una sola consulta (por páginas: la API corta en 1000 filas) */
+  async listDetails(sellIds: number[]): Promise<any[]> {
+    const rows: any[] = []
+    if (sellIds.length === 0) return rows
+    const PAGE = 1000
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await this.client
+        .from('sell_details')
+        .select('id, sell_id, sold_quantity, sold_price, total_sold_price, stock:stocks(product:products(product_name))')
+        .in('sell_id', sellIds)
+        .order('id')
+        .range(from, from + PAGE - 1)
+      if (error) throw error
+      rows.push(...(data ?? []))
+      if ((data ?? []).length < PAGE) return rows
+    }
+  }
+
   async create(input: Omit<Sell, 'id' | 'createdAt' | 'updatedAt' | 'customers'>): Promise<Sell> {
     const payload = toSnakeCaseKeys(input)
     const { data, error } = await this.client
