@@ -3,10 +3,13 @@ import { toCamelCaseKeys, toSnakeCaseKeys } from '@/lib/utils/case'
 import type { Sell, SellDetail } from '@/types/domain'
 import { getUserPermissions, filterDataByPermissions } from '@/lib/permissions'
 
+// Venta que está en "ventas del día" y todavía no se ha mandado al historial
+export const DAY_SALE_STATUS = 2
+
 export class SellsRepository {
   constructor(private readonly client: SupabaseClient<any, any, any>) { }
 
-  async list(options?: { from?: string; to?: string; limit?: number }): Promise<Sell[]> {
+  async list(options?: { from?: string; to?: string; limit?: number; status?: number }): Promise<Sell[]> {
     const { data: { user } } = await this.client.auth.getUser()
     if (!user) throw new Error('User not authenticated')
 
@@ -21,6 +24,7 @@ export class SellsRepository {
     // Filtrar por rango de fechas EN LA DB (sell_date es columna date, YYYY-MM-DD)
     if (options?.from) query = query.gte('sell_date', options.from)
     if (options?.to) query = query.lte('sell_date', options.to)
+    if (options?.status !== undefined) query = query.eq('payment_status', options.status)
 
     const { data, error } = await query.limit(options?.limit ?? 500)
     if (error) throw error
@@ -196,6 +200,63 @@ export class SellsRepository {
       .delete()
       .eq('id', id)
     if (error) throw error
+  }
+
+  // Une varias ventas pendientes en una sola (la más antigua). No toca inventario.
+  // Si se corta a la mitad se puede repetir: los totales salen de las líneas.
+  async merge(sellIds: number[], customerId: number | null, paymentMethod: number, finalStatus = 0): Promise<number> {
+    const [targetId, ...others] = [...sellIds].sort((a, b) => a - b)
+
+    const { data: sales, error: salesError } = await this.client
+      .from('sells').select('id, payment_status').in('id', sellIds)
+    if (salesError) throw salesError
+    if (sales?.length !== sellIds.length || sales.some(s => s.payment_status !== DAY_SALE_STATUS)) {
+      throw new Error('Alguna venta ya fue cerrada, anulada o unida. Vuelve a intentar.')
+    }
+
+    const { error: headerError } = await this.client
+      .from('sells').update({ customer_id: customerId, payment_method: paymentMethod })
+      .eq('id', targetId).select('id').single()
+    if (headerError) throw headerError
+
+    if (others.length > 0) {
+      const { error } = await this.client.from('sell_details').update({ sell_id: targetId }).in('sell_id', others)
+      if (error) throw error
+
+      const { count, error: countError } = await this.client
+        .from('sell_details').select('id', { count: 'exact', head: true }).in('sell_id', others)
+      if (countError) throw countError
+      if (count !== 0) throw new Error('No se pudieron mover los productos')
+    }
+
+    let totalAmount = 0
+    let discountAmount = 0
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await this.client
+        .from('sell_details').select('total_sold_price, discount_amount')
+        .eq('sell_id', targetId).order('id').range(from, from + 999)
+      if (error) throw error
+      for (const d of data ?? []) {
+        totalAmount += d.total_sold_price || 0
+        discountAmount += d.discount_amount || 0
+      }
+      if ((data?.length ?? 0) < 1000) break
+    }
+    // Con estado 0 aparece en el historial; con DAY_SALE_STATUS sigue en ventas del día
+    await this.update(targetId, { totalAmount, paidAmount: totalAmount, discountAmount, paymentStatus: finalStatus } as any)
+
+    if (others.length > 0) {
+      const { data: deleted, error } = await this.client.from('sells').delete().in('id', others).select('id')
+      // Sin permiso para borrar: quedan anuladas y en cero para no sumar dos veces
+      if (error || (deleted?.length ?? 0) !== others.length) {
+        const { error: voidError } = await this.client
+          .from('sells')
+          .update({ payment_status: 3, total_amount: 0, paid_amount: 0, discount_amount: 0 })
+          .in('id', others)
+        if (voidError) throw voidError
+      }
+    }
+    return targetId
   }
 
   async remove(id: number): Promise<void> {

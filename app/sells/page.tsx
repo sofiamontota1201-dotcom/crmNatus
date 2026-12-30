@@ -18,7 +18,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 import { supabase } from "@/lib/supabase"
 import type { Sell, Customer, Stock, SellDetail } from "@/types/domain"
-import { SellsRepository } from "@/lib/repositories/sellsRepository"
+import { SellsRepository, DAY_SALE_STATUS } from "@/lib/repositories/sellsRepository"
 import { CustomersRepository } from "@/lib/repositories/customersRepository"
 import { StocksRepository } from "@/lib/repositories/stocksRepository"
 import { CategoriesRepository } from "@/lib/repositories/categoriesRepository"
@@ -383,10 +383,34 @@ export default function SellsPage() {
   const [removing, setRemoving] = useState(false)
   const [saleLines, setSaleLines] = useState<Record<string, SaleLine[]>>({})
 
-  const loadDaySales = async () => {
+  // Un cliente tiene una sola factura abierta: lo nuevo se suma a la que ya estaba
+  const joinSameCustomer = async (list: any[]) => {
+    // Con ventas sin confirmar no se une: un reintento podría volver a crear una ya unida
+    if ((await pendingSaleQuantities()).size > 0) return false
+    const groups: Record<string, any[]> = {}
+    // Solo mismo cliente, método de pago y día, para no descuadrar la caja
+    for (const sale of list) (groups[`${sale.customerId}|${sale.paymentMethod}|${sale.sellDate}`] ??= []).push(sale)
+    const repeated = Object.values(groups).filter(group => group.length > 1)
+    for (const group of repeated) {
+      await sellsRepository.merge(group.map(sale => sale.id), group[0].customerId ?? null, group[0].paymentMethod, DAY_SALE_STATUS)
+    }
+    return repeated.length > 0
+  }
+
+  // Las cargas van una detrás de otra para que dos uniones no se crucen
+  const loadingRef = useRef<Promise<void>>(Promise.resolve())
+  const loadDaySales = () => (loadingRef.current = loadingRef.current.then(fetchDaySales))
+
+  const fetchDaySales = async () => {
     const today = todayLocalISO()
     try {
-      const list = await sellsRepository.list({ from: today, to: today })
+      // Todo lo que no se ha mandado al historial, aunque sea de un día anterior
+      let list: any[] = await sellsRepository.list({ status: DAY_SALE_STATUS })
+      try {
+        if (await joinSameCustomer(list)) list = await sellsRepository.list({ status: DAY_SALE_STATUS })
+      } catch (err) {
+        console.error("Error joining day sales:", err)
+      }
       setDaySales(list)
       cacheSet("pos:daysales", { date: today, list })
 
@@ -435,7 +459,7 @@ export default function SellsPage() {
     try {
       // Se relee la venta: pudo cambiar o cerrarse desde otro equipo
       const sale = await sellsRepository.getWithDetails(saleId)
-      if (sale.paymentStatus !== 0) {
+      if (sale.paymentStatus !== DAY_SALE_STATUS) {
         toast({ title: "No se puede modificar", description: "Esta venta ya fue cerrada o anulada", variant: "destructive" })
         return
       }
@@ -511,7 +535,7 @@ export default function SellsPage() {
         })) as SaleLine[],
       }
     }),
-    ...daySales.filter(sale => sale.paymentStatus !== 3).map(sale => ({
+    ...daySales.filter(sale => sale.paymentStatus === DAY_SALE_STATUS).map(sale => ({
       key: String(sale.id),
       saleId: sale.id as number | undefined,
       title: `#${sale.id}`,
@@ -520,7 +544,7 @@ export default function SellsPage() {
       total: sale.totalAmount,
       payment: sale.paymentMethod,
       queued: false,
-      editable: sale.paymentStatus === 0,
+      editable: true,
       lines: saleLines[String(sale.id)],
     })),
   ]
@@ -531,6 +555,47 @@ export default function SellsPage() {
       return groups
     }, {}),
   )
+
+  const readyIds = dayEntries.flatMap(e => (e.editable && e.saleId !== undefined ? [e.saleId] : []))
+
+  // Todo lo de la columna se une en UNA sola factura y deja de verse aquí
+  const [sending, setSending] = useState(false)
+  const sendToHistory = async () => {
+    // Una venta a medio enviar podría volver a crearse después de unirla
+    if (queuedSales.length > 0) {
+      toast({ title: "Hay ventas sin enviar", description: "Espera a que se envíen antes de mandar al historial.", variant: "destructive" })
+      return
+    }
+    const sales = daySales.filter(sale => readyIds.includes(sale.id))
+    const sameCustomer = sales.every(sale => sale.customerId === sales[0].customerId)
+    const finalConsumer = customers.find(c => c.customerName?.trim().toLowerCase() === "consumidor final")
+    const customerId = sameCustomer ? sales[0].customerId ?? null : finalConsumer?.id ?? null
+    const customerName = sameCustomer ? sales[0].customers?.customerName || "Consumidor Final" : "Consumidor Final"
+    // Con métodos de pago distintos queda el que más suma
+    const byMethod: Record<number, number> = {}
+    for (const sale of sales) byMethod[sale.paymentMethod] = (byMethod[sale.paymentMethod] || 0) + sale.totalAmount
+    const methods = Object.keys(byMethod).map(Number).sort((x, y) => byMethod[y] - byMethod[x])
+    const amount = sales.reduce((acc, sale) => acc + sale.totalAmount, 0)
+
+    let question = `¿Mandar ${sales.length} ventas en UNA sola factura por $${amount.toLocaleString()} a nombre de ${customerName}?`
+    if (methods.length > 1) question += `\nHay varios métodos de pago: quedará como ${PAYMENT_METHODS[methods[0]]?.name}.`
+    if (sales.length > 1) question += "\nEsto no se puede deshacer."
+    if (!confirm(question)) return
+
+    setSending(true)
+    try {
+      await loadingRef.current
+      const invoiceId = await sellsRepository.merge(readyIds, customerId, methods[0])
+      toast({ title: "✓ Enviado a facturación histórica", description: `Factura #${invoiceId}`, variant: "success" as any, duration: 3000 })
+      router.push("/sales-history")
+    } catch (err: any) {
+      console.error("Error sending to history:", err)
+      toast({ title: "No se pudo enviar", description: err?.message || "Revisa la conexión e intenta de nuevo.", variant: "destructive" })
+    } finally {
+      await loadDaySales()
+      setSending(false)
+    }
+  }
 
   // --- TIQUETE ---
   const [receipt, setReceipt] = useState<ReceiptData | null>(null)
@@ -561,7 +626,7 @@ export default function SellsPage() {
       sellDate: todayLocalISO(),
       discountAmount: totalDiscount,
       paymentMethod: Number.parseInt(paymentMethod),
-      paymentStatus: 0, // Pendiente - se marca pagada en Cerrar Caja
+      paymentStatus: DAY_SALE_STATUS, // No entra al historial hasta mandarla
       details,
     }
     const customerName = customers.find(c => c.id.toString() === customerId)?.customerName || "Consumidor Final"
@@ -1077,9 +1142,8 @@ export default function SellsPage() {
                 {entries.map(entry => (
                   <div key={entry.key} className="border-t border-gray-200 px-2 py-1.5">
                     <p className="text-[10px] text-gray-500 mb-1">
-                      {entry.title} · {new Date(entry.time).toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })} · {PAYMENT_METHODS[entry.payment]?.name ?? "Otro"}
+                      {entry.title} · {new Date(entry.time).toDateString() !== new Date().toDateString() && `${new Date(entry.time).toLocaleDateString("es-CO")} `}{new Date(entry.time).toLocaleTimeString("es-CO", { hour: "2-digit", minute: "2-digit" })} · {PAYMENT_METHODS[entry.payment]?.name ?? "Otro"}
                       {entry.queued && <span className="text-amber-600 font-bold"> · sin enviar</span>}
-                      {!entry.queued && !entry.editable && <span className="font-bold"> · cerrada</span>}
                     </p>
                     {!entry.lines && <p className="text-[11px] text-gray-500">Cargando...</p>}
                     {entry.lines?.map((line, i) => (
@@ -1113,8 +1177,8 @@ export default function SellsPage() {
           <div className="px-3 pb-3 bg-white">
             <Button
               className="w-full font-bold h-11 rounded-lg"
-              onClick={() => router.push("/sales-history")}
-              disabled={dayEntries.length === 0}
+              onClick={sendToHistory}
+              disabled={readyIds.length === 0 || sending || removing}
             >
               Mandar a facturación histórica
             </Button>

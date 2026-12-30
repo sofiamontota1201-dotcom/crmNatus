@@ -85,7 +85,8 @@ export default function SalesHistoryPage() {
             const r = range ?? getDateRange()
             // Filtrar por fecha EN LA DB: solo se traen las ventas del rango visible
             const data = await sellsRepository.list({ from: r.start, to: r.end })
-            setSales(data)
+            // Las que siguen en "ventas del día" todavía no hacen parte del historial
+            setSales(data.filter(sale => sale.paymentStatus !== 2))
         } catch (error) {
             console.error(error)
         } finally {

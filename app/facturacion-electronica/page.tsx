@@ -44,7 +44,7 @@ export default function FacturacionPage() {
   const fetchSales = async () => {
     setLoadingSales(true)
     try {
-      const data = await sellsRepository.list()
+      const data = (await sellsRepository.list()).filter(sale => sale.paymentStatus !== 2)
       setSales(data)
     } catch (error) {
       console.error(error)
